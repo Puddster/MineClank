@@ -248,11 +248,20 @@ button.pinboard-content:hover { background: var(--surface-selected); }
 .error-banner { margin-top: 12px; padding: 9px 11px; border: 1px solid var(--danger-border); border-radius: 5px; color: var(--danger-text); background: var(--surface-error); font-size: 12px; }
 .detail-view-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; border-bottom: 1px solid var(--line); }
 .detail-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.detail-tab-group { display: inline-flex; align-items: center; }
+.detail-tabs.editing .detail-tab-group { border: 1px solid var(--line); border-radius: 4px; }
+.detail-tabs.editing .detail-tab-group.unavailable { opacity: .6; }
 .detail-tab { min-height: 38px; display: inline-flex; align-items: center; gap: 7px; padding: 0 11px; border: 0; border-bottom: 2px solid transparent; color: var(--muted); background: transparent; font: 12px var(--sans); cursor: pointer; }
+.detail-tab:disabled { cursor: default; }
 .detail-tab:hover { color: var(--ink); }
 .detail-tab.selected { border-bottom-color: var(--green); color: var(--ink); font-weight: 700; }
 .detail-tab.selected svg { color: var(--green); }
 .detail-tab svg { flex-shrink: 0; }
+.tab-order-edit, .tab-order-arrow { flex: 0 0 auto; display: grid; place-items: center; min-width: 36px; min-height: 36px; border: 0; border-radius: 4px; color: var(--muted); background: transparent; cursor: pointer; }
+.tab-order-edit:hover, .tab-order-edit.selected, .tab-order-arrow:hover:not([aria-disabled="true"]) { color: var(--green); background: var(--surface-selected); }
+.tab-order-arrow[aria-disabled="true"] { color: var(--text-disabled); cursor: default; }
+.tab-order-reset { min-height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 4px; color: var(--ink-soft); background: var(--surface); font: 11px var(--sans); cursor: pointer; }
+.tab-order-reset:hover { border-color: var(--green); color: var(--green); }
 .status-view { padding: 4px 0 12px; }
 .tab-count { min-width: 18px; padding: 1px 5px; border-radius: 9px; color: var(--green); background: var(--surface-action); font: 9px var(--mono); text-align: center; }
 .detail-view { min-height: 0; flex: 1; }
@@ -552,6 +561,8 @@ button.pinboard-content:hover { background: var(--surface-selected); }
   .detail-tab .tab-label, .detail-tab .tab-count { display: none; }
   .detail-tab.selected { width: auto; padding: 0 11px; }
   .detail-tab.selected .tab-label { display: inline; }
+  .detail-tabs.editing .detail-tab { width: 36px; padding: 0; }
+  .detail-tabs.editing .detail-tab .tab-label { display: none; }
   .detail-view-header { flex-wrap: wrap; gap: 4px; }
   .detail-tabs { gap: 1px; }
 }

@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
-import { createRequestId } from './client.js'
+import { createRequestId, pushNotificationsAvailable } from './client.js'
+import { availableTabOrFirst, DEFAULT_TAB_ORDER, firstAvailableTab, moveTab, readTabOrder, saveTabOrder } from './tab-order.js'
 import DashboardShell from './DashboardShell.jsx'
 import { useDashboardTheme } from './useDashboardTheme.js'
 import { useBotProfileController } from './useBotProfileController.js'
@@ -17,7 +18,8 @@ function Dashboard() {
   const [pending, setPending] = useState({})
   const [notice, setNotice] = useState('')
   const [chatColorsEnabled, setChatColorsEnabled] = useState(true)
-  const [activeView, setActiveView] = useState('status')
+  const [activeView, setActiveView] = useState(null)
+  const [tabPreference, setTabPreference] = useState(readTabOrder)
   const [pinBoards, setPinBoards] = useState({})
   const [notificationSettings, setNotificationSettings] = useState({})
   const [pushPublicKey, setPushPublicKey] = useState('')
@@ -68,6 +70,8 @@ function Dashboard() {
     setBots,
     setSelectedId,
     setActiveView,
+    selectedBotId: selectedBot?.id,
+    setInitialView: bot => setActiveView(current => current ?? firstAvailableTab(tabPreference.order, bot, pushNotificationsAvailable())),
     setSavedMessages,
     setPinBoards,
     setNotificationSettings,
@@ -148,6 +152,12 @@ function Dashboard() {
     setDropConfirmation(slot === null ? null : { id: selectedBot.id, slot, item: JSON.stringify(inventorySlots[slot]) })
   }
 
+  function reorderTab(id, direction) {
+    const order = moveTab(tabPreference.order, id, direction)
+    if (order === tabPreference.order) return
+    setTabPreference(saveTabOrder(order))
+  }
+
   function sendAction(type, values = {}) {
     if (socketRef.current?.readyState !== WebSocket.OPEN) {
       setNotice('Control service is offline')
@@ -195,6 +205,8 @@ function Dashboard() {
     authenticationPrompt={authenticationPrompt}
     panelProps={{
       isPending, sendAction, connection, activeView, setActiveView, openWindow, menuItemCount,
+      tabOrder: tabPreference.order, tabOrderError: tabPreference.error, reorderTab,
+      resetTabOrder: () => setTabPreference(saveTabOrder([...DEFAULT_TAB_ORDER])),
       notificationSettings, pushPublicKey, sendNotificationAction,
       pinBoard,
       inventoryItemCount, savedMessages, inventorySlots, selectedInventorySlot,
@@ -248,6 +260,7 @@ function Dashboard() {
     onSelectBot={bot => {
       setPinEditBotId(null)
       setSelectedId(bot.id)
+      setActiveView(current => availableTabOrFirst(current, tabPreference.order, bot, pushNotificationsAvailable()))
       setSelectedInventorySlot(null)
       setInventoryActionsOpen(false)
       setConfirmDropSlot(null)
