@@ -3,6 +3,71 @@ import test from 'node:test';
 import { createRequestId, pushNotificationsAvailable } from '../src/client.js';
 import { inventoryKeyboardCoordinates } from '../src/inventory-drag.js';
 import { createDashboardMessageHandler } from '../src/dashboard-socket-messages.js';
+import { availableTabOrFirst, DEFAULT_TAB_ORDER, firstAvailableTab, moveTab, normalizeTabOrder, readTabOrder, saveTabOrder, TAB_ORDER_STORAGE_KEY } from '../src/tab-order.js';
+
+test('resetting tab order persists the default and reports storage failures', () => {
+    let saved = JSON.stringify(['menu', 'inventory']);
+    const storage = {
+        getItem: () => saved,
+        setItem: (key, value) => { assert.equal(key, TAB_ORDER_STORAGE_KEY); saved = value; }
+    };
+    const result = saveTabOrder([...DEFAULT_TAB_ORDER], () => storage);
+    assert.equal(result.error, '');
+    assert.deepEqual(readTabOrder(() => storage).order, DEFAULT_TAB_ORDER);
+    const failed = saveTabOrder([...DEFAULT_TAB_ORDER], () => { throw new Error('denied'); });
+    assert.deepEqual(failed.order, DEFAULT_TAB_ORDER);
+    assert.match(failed.error, /could not be saved/);
+});
+
+test('tab order restores known unique tabs and appends missing tabs in default order', () => {
+    const restored = normalizeTabOrder(['menu', 'inventory', 'menu', 'removed', null]);
+    assert.deepEqual(restored, ['menu', 'inventory', ...DEFAULT_TAB_ORDER.filter(id => id !== 'menu' && id !== 'inventory')]);
+    assert.deepEqual(normalizeTabOrder(null), DEFAULT_TAB_ORDER);
+    const storage = { getItem: key => {
+        assert.equal(key, TAB_ORDER_STORAGE_KEY);
+        return JSON.stringify(['inventory', 'status']);
+    } };
+    assert.equal(readTabOrder(() => storage).order[0], 'inventory');
+    assert.match(readTabOrder(() => ({ getItem: () => '{' })).error, /invalid/);
+    assert.match(readTabOrder(() => { throw new Error('denied'); }).error, /could not be read/);
+});
+
+test('moving tabs preserves all entries and respects boundaries', () => {
+    const initial = ['status', 'stream', 'menu'];
+    assert.deepEqual(moveTab(initial, 'stream', -1), ['stream', 'status', 'menu']);
+    assert.deepEqual(moveTab(initial, 'stream', 1), ['status', 'menu', 'stream']);
+    assert.strictEqual(moveTab(initial, 'status', -1), initial);
+    assert.strictEqual(moveTab(initial, 'menu', 1), initial);
+});
+
+test('default and bot switching skip unavailable conditional tabs without changing the order', () => {
+    const order = normalizeTabOrder(['menu', 'notifications', 'inventory']);
+    const noMenu = { openWindow: null };
+    const menu = { openWindow: { id: 1 } };
+    assert.equal(firstAvailableTab(order, noMenu, false), 'inventory');
+    assert.equal(firstAvailableTab(order, noMenu, true), 'notifications');
+    assert.equal(firstAvailableTab(order, menu, false), 'menu');
+    assert.equal(availableTabOrFirst('stream', order, noMenu, false), 'stream');
+    assert.equal(availableTabOrFirst('menu', order, noMenu, false), 'inventory');
+    assert.equal(order[0], 'menu');
+});
+
+test('snapshot selects an initial tab without overriding subsequent navigation on reconnect', () => {
+    let activeView = null;
+    const order = normalizeTabOrder(['menu', 'inventory']);
+    const handler = createDashboardMessageHandler({
+        setBots() {},
+        setSelectedId() {},
+        setInitialView: bot => { activeView ??= firstAvailableTab(order, bot, false); },
+        openWindowsRef: { current: {} }
+    });
+    const snapshot = bot => handler({ data: JSON.stringify({ type: 'snapshot', bots: [bot] }) });
+    snapshot({ id: 'alpha', openWindow: null });
+    assert.equal(activeView, 'inventory');
+    activeView = 'stream';
+    snapshot({ id: 'alpha', openWindow: { id: 1 } });
+    assert.equal(activeView, 'stream');
+});
 
 test('push availability requires a secure context and all browser APIs', () => {
     const browser = { isSecureContext: true, Notification: { permission: 'denied' }, PushManager: {} };
@@ -58,10 +123,12 @@ test('closing a server menu returns to status without overriding an explicitly c
     let activeView = 'menu';
     const handler = createDashboardMessageHandler({
         openWindowsRef: { current: { alpha: true } },
+        selectedBotId: 'alpha',
         setActiveView: update => { activeView = typeof update === 'function' ? update(activeView) : update; },
         setBots() {},
         setSelectedId() {}
     });
+
     const state = openWindow => ({ data: JSON.stringify({
         type: 'bot:state', bot: { id: 'alpha', status: 'online', openWindow }
     }) });
@@ -72,6 +139,19 @@ test('closing a server menu returns to status without overriding an explicitly c
     activeView = 'inventory';
     handler(state(null));
     assert.equal(activeView, 'inventory');
+});
+
+test('closing another bot’s server menu does not change the selected view', () => {
+    let activeView = 'menu';
+    const handler = createDashboardMessageHandler({
+        openWindowsRef: { current: { beta: true } },
+        selectedBotId: 'alpha',
+        setActiveView: update => { activeView = typeof update === 'function' ? update(activeView) : update; },
+        setBots() {},
+        setSelectedId() {}
+    });
+    handler({ data: JSON.stringify({ type: 'bot:state', bot: { id: 'beta', status: 'online', openWindow: null } }) });
+    assert.equal(activeView, 'menu');
 });
 
 test('direct message events are retained through bot state updates', () => {

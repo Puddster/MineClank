@@ -31,6 +31,7 @@ function updateBot(setBots, id, update) {
 function handleSnapshot(message, handlers) {
   handlers.setBots(message.bots)
   handlers.setSelectedId(current => current || message.bots[0]?.id || null)
+  if (message.bots[0]) handlers.setInitialView?.(message.bots[0])
   handlers.openWindowsRef.current = Object.fromEntries(message.bots.map(bot => [bot.id, Boolean(bot.openWindow)]))
 }
 
@@ -42,7 +43,7 @@ function handleBotState(message, handlers) {
   if (hasWindow && !hadWindow) {
     handlers.setSelectedId(bot.id)
     handlers.setActiveView('menu')
-  } else if (!hasWindow && hadWindow) {
+  } else if (!hasWindow && hadWindow && handlers.selectedBotId === bot.id) {
     handlers.setActiveView(current => current === 'menu' ? 'status' : current)
   }
   updateBot(handlers.setBots, bot.id, current => ({ ...current, ...bot, logs: current.logs || [] }))
