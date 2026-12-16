@@ -1,6 +1,6 @@
 services:
   mineclank:
-    image: ghcr.io/puddster/mineclank:latest
+    image: ghcr.io/puddster/mineclank:${MINECLANK_TAG:-latest}
     restart: unless-stopped
     environment:
       NODE_ENV: production

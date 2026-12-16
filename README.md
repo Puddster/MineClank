@@ -125,6 +125,8 @@ docker compose -f docker-compose.example.yml pull
 docker compose -f docker-compose.example.yml up -d
 ```
 
+To run the multi-user beta (for example on a staging server), add `MINECLANK_TAG=beta` to `.env`; the `beta` image is built from the `feature/postgres-foundation` branch on every push, after the tests pass. Give staging its own Google OAuth client or add its `/auth/callback` URL to the existing one.
+
 Change the origin to match the proxy URL. The Compose service is not published on a host port; attach the proxy to the same external Docker network and proxy traffic to `mineclank:3001`. The named `mineclank-auth` volume persists Microsoft login tokens, and `mineclank-postgres` persists the database (bot profiles, saved messages, pin boards and notification settings). PostgreSQL is only reachable on the Compose project's internal network. The `mineclank-data` volume holds the SQLite files of earlier versions for the one-time import, and legacy bot JSON files can remain mounted read-only for the first-start profile import. Keep all volumes private. If the GHCR package is private, authenticate Docker to `ghcr.io` on the deployment host before pulling.
 
 ## Dashboard controls

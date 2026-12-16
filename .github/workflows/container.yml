@@ -7,6 +7,8 @@ on:
   push:
     branches:
       - main
+      # Multi-user beta: published as :beta for staging until it merges into main.
+      - feature/postgres-foundation
     tags:
       - 'v*'
 
@@ -81,6 +83,7 @@ jobs:
             type=ref,event=tag
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/feature/postgres-foundation' }}
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
