@@ -100,16 +100,21 @@ export function createControlServer({
         while (index < addresses.length - 1 && trust(addresses[index], index)) index += 1;
         return addresses[index] ?? null;
     };
-    // userId is whose data is shown; actorId is who acts (they differ only when an admin impersonates).
-    const contextFor = (identity, ip) => ({
-        actorId: identity.userId,
-        actorEmail: identity.email ?? null,
-        userId: identity.userId,
-        role: identity.role,
-        impersonating: false,
-        readOnly: false,
-        ip
-    });
+    // userId is whose data is shown; actorId is who acts. They differ only while an admin views as
+    // another user, which is always read-only.
+    const contextFor = (identity, ip) => {
+        const target = identity.impersonating ?? null;
+        return {
+            actorId: identity.userId,
+            actorEmail: identity.email ?? null,
+            userId: target?.userId ?? identity.userId,
+            role: identity.role,
+            impersonating: Boolean(target),
+            readOnly: Boolean(target),
+            tokenHash: identity.tokenHash ?? null,
+            ip
+        };
+    };
 
     // Admin page requests go through the same dispatcher and checks as WebSocket actions.
     app.post('/api/admin/actions', express.json({ limit: requestLimit }), async (request, response, next) => {
@@ -137,7 +142,7 @@ export function createControlServer({
         try {
             const identity = await auth.authenticate(request);
             if (!identity) return response.sendStatus(401);
-            response.json({ bots: manager.getSnapshot(identity.userId) });
+            response.json({ bots: manager.getSnapshot(contextFor(identity, request.ip).userId) });
         } catch (error) {
             next(error);
         }
@@ -178,6 +183,15 @@ export function createControlServer({
     auth.on?.('user-revoked', userId => {
         for (const client of webSockets.clients) {
             if (client.context?.actorId === userId || client.context?.userId === userId) client.close(4003, 'Account blocked');
+        }
+    });
+
+    // Sockets of the admin session that started or stopped viewing as someone reconnect with the new scope.
+    auth.on?.('impersonation-changed', ({ actorId, tokenHash }) => {
+        for (const client of webSockets.clients) {
+            if (client.context?.actorId === actorId && (tokenHash === null || client.context.tokenHash === tokenHash)) {
+                client.close(4002, 'View changed');
+            }
         }
     });
 

@@ -1,4 +1,4 @@
-import { Ban, Bot, CircleStop, RefreshCw, ShieldCheck, Undo2 } from 'lucide-react'
+import { Ban, Bot, CircleStop, Eye, RefreshCw, ShieldCheck, Undo2 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { adminAction, auditActionLabels, describeAuditTarget, formatTime } from './admin-client.js'
 import ThemeToggle from './ThemeToggle.jsx'
@@ -18,7 +18,7 @@ function askReason(question) {
   return reason === null ? null : reason.trim()
 }
 
-function UsersTable({ users, currentUserId, busy, onAction }) {
+function UsersTable({ users, currentUserId, busy, onAction, onViewAs }) {
   return (
     <section className="admin-section panel" aria-labelledby="admin-users">
       <div className="admin-section-heading"><span className="panel-kicker">ACCOUNTS</span><h2 id="admin-users">Users</h2></div>
@@ -34,6 +34,10 @@ function UsersTable({ users, currentUserId, busy, onAction }) {
                 <td>{user.botCount}</td>
                 <td>{formatTime(user.lastLoginAt)}</td>
                 <td className="admin-actions">
+                  {user.id !== currentUserId && (
+                    <button className="inventory-action-button" type="button" disabled={busy} title="See their dashboard read-only"
+                      onClick={() => onViewAs(user.id)}><Eye size={13} /> View as</button>
+                  )}
                   {user.status === 'blocked' ? (
                     <button className="inventory-action-button" type="button" disabled={busy}
                       onClick={() => onAction('admin:user-unblock', { userId: user.id })}><Undo2 size={13} /> Unblock</button>
@@ -144,6 +148,14 @@ export default function AdminPage({ user, canSignOut, theme }) {
     apply(fetchAdminData())
   }, [apply])
 
+  function viewAs(userId) {
+    setStatus(current => ({ ...current, busy: true, error: '' }))
+    adminAction('admin:impersonate-start', { userId }).then(
+      () => window.location.assign('/'),
+      error => setStatus(current => ({ ...current, busy: false, error: error.message }))
+    )
+  }
+
   function runAction(type, values) {
     setStatus(current => ({ ...current, busy: true, error: '' }))
     apply(adminAction(type, values).then(fetchAdminData))
@@ -167,7 +179,7 @@ export default function AdminPage({ user, canSignOut, theme }) {
         </button>
       </section>
       {status.error && <div className="error-banner" role="alert">{status.error}</div>}
-      <UsersTable users={data.users} currentUserId={user.id} busy={status.busy} onAction={runAction} />
+      <UsersTable users={data.users} currentUserId={user.id} busy={status.busy} onAction={runAction} onViewAs={viewAs} />
       <BotsTable bots={data.bots} busy={status.busy} onAction={runAction} />
       <AuditLog entries={data.entries} />
       <ThemeToggle activeTheme={theme.activeTheme} onToggle={theme.toggleTheme} />

@@ -11,7 +11,9 @@ export const PERMISSIONS = Object.freeze({
     'devices.manage': { mutates: true },
     'admin.read': { mutates: false },
     'admin.bots': { mutates: true },
-    'admin.users': { mutates: true }
+    'admin.users': { mutates: true },
+    // Changes only the admin's own session, so it stays allowed while viewing read-only as someone.
+    'admin.impersonate': { mutates: false }
 });
 
 const userPermissions = ['bot.control', 'bot.manage', 'messages.manage', 'devices.manage'];
@@ -19,7 +21,7 @@ const userPermissions = ['bot.control', 'bot.manage', 'messages.manage', 'device
 // Roles are a column for now; this map is the one place that says what each can do.
 export const ROLE_PERMISSIONS = Object.freeze({
     user: new Set(userPermissions),
-    admin: new Set([...userPermissions, 'admin.read', 'admin.bots', 'admin.users'])
+    admin: new Set([...userPermissions, 'admin.read', 'admin.bots', 'admin.users', 'admin.impersonate'])
 });
 
 // bot: request.id must name a bot in the caller's scope. user: acts only on the caller's own data.
@@ -145,6 +147,8 @@ export function createActionHandlers({ admin = null, manager, savedMessages, pin
         ['admin:bot-unblock', adminAction('admin.bots', (service, request, context) => service.unblockBot(context, request.id))],
         ['admin:user-block', adminAction('admin.users', (service, request, context) => service.blockUser(context, request.userId, request.reason))],
         ['admin:user-unblock', adminAction('admin.users', (service, request, context) => service.unblockUser(context, request.userId))],
+        ['admin:impersonate-start', adminAction('admin.impersonate', (service, request, context) => service.startImpersonation(context, request.userId))],
+        ['admin:impersonate-stop', adminAction('admin.impersonate', (service, _request, context) => service.stopImpersonation(context))],
         ['saved-message:delete', user('messages.manage', async (request, context) => {
             const result = await requireSavedMessages().delete(context.userId, request.messageId);
             if (pinBoards) {

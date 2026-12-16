@@ -109,6 +109,12 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
     const sessionCookie = secure ? '__Host-mineclank_session' : 'mineclank_session';
     const stateCookie = secure ? '__Host-mineclank_login' : 'mineclank_login';
     const proxyCache = new Map();
+    // Proxy sign-in has no session row, so its impersonation lives here, per admin, until restart.
+    const proxyImpersonation = new Map();
+    const withProxyImpersonation = identity => {
+        const target = identity.role === 'admin' ? proxyImpersonation.get(identity.userId) : null;
+        return { ...identity, impersonating: target ?? null };
+    };
 
     const cookie = (name, value, maxAge) => [
         `${name}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`, ...(secure ? ['Secure'] : [])
@@ -121,13 +127,13 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
         const email = typeof headerEmail === 'string' && headerEmail ? headerEmail : subject;
         const key = `${subject}\n${email}`;
         const cached = proxyCache.get(key);
-        if (cached && cached.expiresAt > Date.now()) return cached.identity;
+        if (cached && cached.expiresAt > Date.now()) return withProxyImpersonation(cached.identity);
         try {
             const user = await users.signIn({ provider: 'proxy', subject, email, emailVerified: true });
             onSignIn(user);
             const identity = { userId: user.id, email: user.email, displayName: user.displayName, avatarUrl: user.avatarUrl, role: user.role, tokenHash: null };
             proxyCache.set(key, { identity, expiresAt: Date.now() + proxyCacheMs });
-            return identity;
+            return withProxyImpersonation(identity);
         } catch (error) {
             if (error instanceof AuthError) return null;
             throw error;
@@ -149,6 +155,10 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
                 if (!identity) return response.status(401).json({ provider: config.provider });
                 response.set('Cache-Control', 'no-store').json({
                     user: publicUser(identity),
+                    // Shown only to the admin; the impersonated user's own sessions are not touched.
+                    impersonating: identity.impersonating
+                        ? { id: identity.impersonating.userId, email: identity.impersonating.email, displayName: identity.impersonating.displayName ?? null }
+                        : null,
                     provider: config.provider,
                     canSignOut: config.provider === 'google'
                 });
@@ -227,8 +237,25 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
         return router;
     }
 
+    // Starts (target) or stops (null) viewing as another user for the admin's current session. Call
+    // saveImpersonation inside the transaction that writes the audit entry and applyImpersonation after it
+    // commits, so reconnecting sockets never see the change before it is saved.
+    async function saveImpersonation(context, target, client) {
+        if (context.tokenHash) await sessions.setImpersonation(context.tokenHash, target?.userId ?? null, client);
+        else if (config.provider !== 'proxy') throw new Error('Your session has ended');
+    }
+
+    function applyImpersonation(context, target) {
+        if (!context.tokenHash && config.provider === 'proxy') {
+            if (target) proxyImpersonation.set(context.actorId, target);
+            else proxyImpersonation.delete(context.actorId);
+        }
+        events.emit('impersonation-changed', { actorId: context.actorId, tokenHash: context.tokenHash ?? null });
+    }
+
     // Ends every session of the user and tells open sockets to close.
     async function revokeUser(userId) {
+        proxyImpersonation.delete(userId);
         const tokenHashes = await sessions.revokeUser(userId);
         for (const [key, entry] of proxyCache) {
             if (entry.identity.userId === userId) proxyCache.delete(key);
@@ -242,6 +269,8 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
         authenticate,
         createRouter,
         revokeUser,
+        saveImpersonation,
+        applyImpersonation,
         on: (event, listener) => events.on(event, listener)
     };
 }

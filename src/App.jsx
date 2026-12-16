@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import AdminPage from './AdminPage.jsx'
 import Dashboard from './Dashboard.jsx'
+import ImpersonationBanner from './ImpersonationBanner.jsx'
 import LoginPage from './LoginPage.jsx'
 import { fetchCurrentUser, readAuthError } from './auth-client.js'
 import { useDashboardTheme } from './useDashboardTheme.js'
@@ -29,11 +30,12 @@ export default function App() {
   }, [authError, applyResult])
 
   if (session.status === 'signed-in') {
+    const banner = session.impersonating && <ImpersonationBanner impersonating={session.impersonating} />
     // The server checks every admin request; this only decides which page to draw.
     if (window.location.pathname === '/admin' && session.user.role === 'admin') {
-      return <AdminPage user={session.user} canSignOut={session.canSignOut} theme={theme} />
+      return <>{banner}<AdminPage user={session.user} canSignOut={session.canSignOut} theme={theme} /></>
     }
-    return <Dashboard user={session.user} canSignOut={session.canSignOut} theme={theme} onConnectionLost={refreshSession} />
+    return <>{banner}<Dashboard user={session.user} canSignOut={session.canSignOut} theme={theme} onConnectionLost={refreshSession} /></>
   }
   return <LoginPage session={session} error={authError} theme={theme} onRetry={refreshSession} />
 }

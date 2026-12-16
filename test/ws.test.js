@@ -140,13 +140,18 @@ class FakeSavedMessages {
 const testIdentity = { userId: USER_ID, email: 'player@example.com', role: 'user', tokenHash: 'session-1' };
 
 const otherIdentity = { userId: OTHER_USER_ID, email: 'other@example.com', role: 'user', tokenHash: 'session-2' };
+// An admin (the other user, promoted) viewing as the first user.
+const viewerIdentity = {
+    userId: OTHER_USER_ID, email: 'admin@example.com', role: 'admin', tokenHash: 'session-3',
+    impersonating: { userId: USER_ID, email: 'player@example.com', displayName: null, role: 'user' }
+};
 
 // The x-test-user header picks the other user, so one server can hold sockets of two users.
 function fakeAuth({ identity = testIdentity, provider = 'google' } = {}) {
     const listeners = new Map();
     return {
         provider,
-        authenticate: async request => (request.headers['x-test-user'] === 'other' ? otherIdentity : identity),
+        authenticate: async request => ({ other: otherIdentity, viewer: viewerIdentity }[request.headers['x-test-user']] ?? identity),
         createRouter: () => (_request, _response, next) => next(),
         on: (event, listener) => listeners.set(event, listener),
         emit: (event, value) => listeners.get(event)?.(value)
@@ -882,4 +887,57 @@ test('closes every socket of a blocked user', async t => {
     assert.equal(code, 4003);
     assert.equal(other.readyState, WebSocket.OPEN);
     other.close();
+});
+
+test('an admin viewing as a user sees their bots, chat and DMs but cannot change anything', async t => {
+    const calls = [];
+    const admin = { stopImpersonation: async context => { calls.push(['stop', context.actorId, context.userId]); return { impersonating: null }; } };
+    const auth = fakeAuth();
+    const { manager, url, origin } = await openServer(t, { auth, admin });
+    const connect = async user => {
+        const socket = new WebSocket(url, { headers: { origin: 'http://localhost:5173', ...(user ? { 'x-test-user': user } : {}) } });
+        const received = [];
+        socket.on('message', data => received.push(JSON.parse(data.toString())));
+        await nextSocketMessage(socket, 'snapshot');
+        return { socket, received };
+    };
+    const owner = await connect(null);
+    const viewer = await connect('viewer');
+    assert.deepEqual(viewer.received[0].bots.map(bot => bot.id), [ALPHA], "the viewer gets the user's bots");
+
+    const seen = Promise.all([nextSocketMessage(viewer.socket, 'bot:log'), nextSocketMessage(viewer.socket, 'bot:direct-message')]);
+    manager.emit('bot-log', { id: ALPHA, entry: { text: '<Bob> hi' } });
+    manager.emit('bot-direct-message', { id: ALPHA, entry: { player: 'Bob', text: 'psst' } });
+    const [log, dm] = await seen;
+    assert.equal(log.entry.text, '<Bob> hi');
+    assert.equal(dm.entry.text, 'psst');
+
+    for (const request of [
+        { type: 'bot:command', id: ALPHA, command: '/pay x 1' },
+        { type: 'bot:stop', id: ALPHA },
+        { type: 'saved-message:create', entry: {} },
+        { type: 'notifications:subscribe', subscription: {} },
+        { type: 'admin:bot-block', id: ALPHA }
+    ]) {
+        const result = nextSocketMessage(viewer.socket, 'action:result');
+        viewer.socket.send(JSON.stringify({ ...request, requestId: request.type }));
+        assert.deepEqual(await result, { type: 'action:result', requestId: request.type, ok: false, error: 'This session is read-only' });
+    }
+    assert.deepEqual(manager.commands, []);
+
+    const stopped = nextSocketMessage(viewer.socket, 'action:result');
+    viewer.socket.send(JSON.stringify({ type: 'admin:impersonate-stop', requestId: 'stop' }));
+    assert.equal((await stopped).ok, true, 'stopping the view stays allowed');
+    assert.deepEqual(calls, [['stop', OTHER_USER_ID, USER_ID]]);
+
+    const bots = await fetch(`${origin}/api/bots`, { headers: { 'x-test-user': 'viewer' } });
+    assert.deepEqual((await bots.json()).bots.map(bot => bot.id), [ALPHA]);
+    assert.deepEqual(owner.received.map(message => message.type).filter(type => type.startsWith('action') || type.startsWith('admin')), [],
+        'nothing about the viewer reaches the user');
+
+    const closed = once(viewer.socket, 'close');
+    auth.emit('impersonation-changed', { actorId: OTHER_USER_ID, tokenHash: 'session-3' });
+    assert.equal((await closed)[0], 4002);
+    assert.equal(owner.socket.readyState, WebSocket.OPEN, "the user's own socket stays open");
+    owner.socket.close();
 });

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import os from 'node:os';
 import { Admin, validateReason } from '../server/admin.js';
+import { createAuth, readAuthConfig } from '../server/auth.js';
 import { AuditLog } from '../server/audit-log.js';
 import { BotSettings } from '../server/bot-settings.js';
 import { Sessions } from '../server/sessions.js';
@@ -154,4 +155,71 @@ test('validates reasons', () => {
     assert.equal(validateReason(' ok '), 'ok');
     assert.throws(() => validateReason('a\nb'), /single line/);
     assert.throws(() => validateReason(5), /text/);
+});
+
+async function impersonationSetup(t) {
+    const base = await setup(t);
+    const config = readAuthConfig({ AUTH_PROVIDER: 'proxy', ADMIN_EMAILS: 'admin@example.test', ALLOWED_EMAILS: '*' });
+    const users = new Users(base.pool, config);
+    const auth = createAuth({ config, users, sessions: base.sessions, pool: base.pool, logger: { warn() {} } });
+    const events = [];
+    auth.on('impersonation-changed', event => events.push(event));
+    const admin = new Admin({ pool: base.pool, manager: base.manager, users, botSettings: base.botSettings, auditLog: base.auditLog, auth });
+    return { ...base, auth, admin, events };
+}
+
+databaseTest('an admin session views as a user read-only until it stops, and both ends are audited', async t => {
+    const { admin, adminId, ownerId, sessions, auditLog, events, pool, context } = await impersonationSetup(t);
+    const token = await sessions.create(adminId);
+    const ownerToken = await sessions.create(ownerId);
+    const session = await sessions.resolve(token);
+    assert.equal(session.impersonating, null);
+    const sessionContext = { ...context, tokenHash: session.tokenHash };
+
+    assert.deepEqual(await admin.startImpersonation(sessionContext, ownerId), {
+        impersonating: { id: ownerId, email: 'owner@example.test', displayName: null }
+    });
+    assert.deepEqual((await sessions.resolve(token)).impersonating, { userId: ownerId, email: 'owner@example.test', displayName: null, role: 'user' });
+    assert.equal((await sessions.resolve(ownerToken)).impersonating, null, "the user's own session is unchanged");
+    assert.deepEqual(events, [{ actorId: adminId, tokenHash: session.tokenHash }]);
+
+    const viewing = { ...sessionContext, userId: ownerId, impersonating: true, readOnly: true };
+    await admin.stopImpersonation(viewing);
+    assert.equal((await sessions.resolve(token)).impersonating, null);
+    assert.deepEqual(await admin.stopImpersonation(sessionContext), { impersonating: null }, 'stopping when not viewing does nothing');
+
+    const entries = await auditLog.list();
+    assert.deepEqual(entries.map(entry => [entry.action, entry.targetId, entry.impersonatedUserId, entry.metadata.email]), [
+        ['impersonation.stop', ownerId, ownerId, 'owner@example.test'],
+        ['impersonation.start', ownerId, null, 'owner@example.test']
+    ]);
+
+    await admin.startImpersonation(sessionContext, ownerId);
+    await pool.query("UPDATE users SET role = 'user' WHERE id = $1", [adminId]);
+    assert.equal((await sessions.resolve(token)).impersonating, null, 'a demoted admin no longer sees as anyone');
+
+    await assert.rejects(admin.startImpersonation(sessionContext, adminId), /as yourself/);
+    await assert.rejects(admin.startImpersonation(sessionContext, '00000000-0000-4000-8000-000000000000'), /User was not found/);
+    await assert.rejects(admin.startImpersonation({ ...sessionContext, tokenHash: 'gone' }, ownerId), /session has ended/);
+    assert.equal((await auditLog.list()).length, 3, 'refused attempts leave no entry');
+});
+
+databaseTest('proxy sign-in keeps the view per admin and the audit entry is written first', async t => {
+    const { admin, auth, ownerId, auditLog } = await impersonationSetup(t);
+    const request = { headers: { 'x-auth-request-user': 'admin', 'x-auth-request-email': 'admin@example.test' } };
+    const identity = await auth.authenticate(request);
+    assert.equal(identity.impersonating, null);
+    const context = { actorId: identity.userId, actorEmail: identity.email, userId: identity.userId, role: 'admin', impersonating: false, readOnly: false, tokenHash: null };
+
+    const realAudit = admin.auditLog;
+    admin.auditLog = { record: async () => { throw new Error('audit unavailable'); } };
+    await assert.rejects(admin.startImpersonation(context, ownerId), /audit unavailable/);
+    assert.equal((await auth.authenticate(request)).impersonating, null, 'nothing changes without its audit entry');
+    admin.auditLog = realAudit;
+
+    await admin.startImpersonation(context, ownerId);
+    assert.equal((await auth.authenticate(request)).impersonating.userId, ownerId);
+    await admin.stopImpersonation({ ...context, userId: ownerId, impersonating: true, readOnly: true });
+    assert.equal((await auth.authenticate(request)).impersonating, null);
+    assert.equal((await auditLog.list()).length, 2);
 });

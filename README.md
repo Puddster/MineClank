@@ -72,6 +72,8 @@ Admins open **Admin** from the user menu (`/admin`) to see every user and bot an
 - **Block** a bot. It stops and cannot be started, also by auto-start, until an admin unblocks it. The owner sees "Blocked by admin" and the reason.
 - **Block** a user. Their sessions end and their open dashboards close, all their bots stop, and they cannot sign in or start bots until unblocked. Admins (and yourself) cannot be blocked; remove an address from `ADMIN_EMAILS` first, and it loses the admin role at its next sign-in.
 
+- **View as** a user. The admin's dashboard shows that user's bots, logs, chat, DMs, saved messages and settings, with a banner at the top. The view is read-only: the server refuses every change, whatever the page shows. The user is not notified. It applies only to the admin's current session (with proxy sign-in, to the admin until **Stop viewing** or a server restart) and ends at sign-out.
+
 Every admin action is written to the `audit_log` table with who did it, when, from which address and why, in the same transaction as the change. The table refuses updates and deletes.
 
 ### Google (default)

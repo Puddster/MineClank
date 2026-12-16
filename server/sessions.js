@@ -47,9 +47,17 @@ export class Sessions {
             FROM users u
             WHERE s.token_hash = $1 AND u.id = s.user_id AND u.status = 'active' AND s.expires_at > now()
             RETURNING u.id AS "userId", u.email, u.display_name AS "displayName", u.avatar_url AS "avatarUrl",
-                u.role, s.expires_at AS "expiresAt"
+                u.role, s.expires_at AS "expiresAt",
+                -- Impersonation counts only while the session's own user is still an admin.
+                (SELECT json_build_object('userId', t.id, 'email', t.email, 'displayName', t.display_name, 'role', t.role)
+                    FROM users t WHERE t.id = s.impersonated_user_id AND u.role = 'admin') AS impersonating
         `, [tokenHash, this.idleMs, this.absoluteMs]);
         return rows[0] ? { ...rows[0], tokenHash } : null;
+    }
+
+    async setImpersonation(tokenHash, targetUserId, client = this.pool) {
+        const result = await client.query('UPDATE sessions SET impersonated_user_id = $2 WHERE token_hash = $1', [tokenHash, targetUserId]);
+        if (!result.rowCount) throw new Error('Your session has ended');
     }
 
     async revoke(token) {

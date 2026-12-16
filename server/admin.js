@@ -94,6 +94,43 @@ export class Admin {
         return this.setUserStatus(context, userId, 'active', null);
     }
 
+    // Read-only viewing as another user, for this admin session only. The user is not told; the audit log is.
+    async startImpersonation(context, userId) {
+        requireUuid(userId, 'User was not found');
+        if (userId === context.actorId) throw new Error('You cannot view as yourself');
+        const target = await withTransaction(this.pool, async client => {
+            const user = await this.users.getById(userId, client);
+            if (!user) throw new Error('User was not found');
+            const impersonated = { userId: user.id, email: user.email, displayName: user.displayName ?? null, role: user.role };
+            await this.auth.saveImpersonation(context, impersonated, client);
+            await this.audit(context, {
+                action: 'impersonation.start',
+                targetType: 'user',
+                targetId: user.id,
+                metadata: { email: user.email }
+            }, client);
+            return impersonated;
+        });
+        this.auth.applyImpersonation(context, target);
+        return { impersonating: { id: target.userId, email: target.email, displayName: target.displayName } };
+    }
+
+    async stopImpersonation(context) {
+        if (!context.impersonating) return { impersonating: null };
+        await withTransaction(this.pool, async client => {
+            await this.auth.saveImpersonation(context, null, client);
+            const user = await this.users.getById(context.userId, client);
+            await this.audit(context, {
+                action: 'impersonation.stop',
+                targetType: 'user',
+                targetId: context.userId,
+                metadata: { email: user?.email ?? null }
+            }, client);
+        });
+        this.auth.applyImpersonation(context, null);
+        return { impersonating: null };
+    }
+
     listUsers() {
         return this.users.list();
     }

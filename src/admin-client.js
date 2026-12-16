@@ -18,7 +18,9 @@ export const auditActionLabels = {
   'bot.block': 'Blocked bot',
   'bot.unblock': 'Unblocked bot',
   'user.block': 'Blocked user',
-  'user.unblock': 'Unblocked user'
+  'user.unblock': 'Unblocked user',
+  'impersonation.start': 'Started viewing as',
+  'impersonation.stop': 'Stopped viewing as'
 }
 
 export function describeAuditTarget(entry) {

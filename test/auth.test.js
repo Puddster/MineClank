@@ -247,3 +247,15 @@ databaseTest('revoking a user ends proxy sign-in at once despite the identity ca
     assert.deepEqual(events, [me.user.id]);
     assert.equal((await fetch(`${origin}/api/me`, { headers })).status, 401);
 });
+
+databaseTest('the admin sees who they are viewing as in /api/me', async t => {
+    const { auth, origin } = await openAuthServer(t, { provider: 'proxy' });
+    const boss = { 'x-auth-request-user': 'boss', 'x-auth-request-email': 'boss@example.com' };
+    const ana = await (await fetch(`${origin}/api/me`, { headers: { 'x-auth-request-user': 'ana', 'x-auth-request-email': 'ana@team.test' } })).json();
+    const me = await (await fetch(`${origin}/api/me`, { headers: boss })).json();
+    assert.equal(me.impersonating, null);
+    auth.applyImpersonation({ actorId: me.user.id, tokenHash: null }, { userId: ana.user.id, email: 'ana@team.test', displayName: null, role: 'user' });
+    const viewing = await (await fetch(`${origin}/api/me`, { headers: boss })).json();
+    assert.equal(viewing.user.email, 'boss@example.com', 'the signed-in user is still the admin');
+    assert.deepEqual(viewing.impersonating, { id: ana.user.id, email: 'ana@team.test', displayName: null });
+});
