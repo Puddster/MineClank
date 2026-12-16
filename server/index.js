@@ -4,6 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { BotManager } from './bot-manager.js';
 import { BotSettings } from './bot-settings.js';
 import { createPool, runMigrations } from './database.js';
+import { createAuth, createGoogleOidc, readAuthConfig } from './auth.js';
+import { Users } from './users.js';
+import { Sessions } from './sessions.js';
 import { SavedMessages } from './saved-messages.js';
 import { PinBoards } from './pin-boards.js';
 import { createControlServer } from './ws.js';
@@ -13,8 +16,29 @@ import { NotificationMonitor } from './notification-monitor.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dataDir = resolve(projectRoot, process.env.MINECLANK_DATA_DIR || '.data');
+const authConfig = readAuthConfig();
 const pool = createPool();
 await runMigrations(pool);
+const users = new Users(pool, authConfig);
+const sessions = new Sessions(pool);
+const auth = createAuth({
+    config: authConfig,
+    users,
+    sessions,
+    pool,
+    oidc: authConfig.provider === 'google'
+        ? await createGoogleOidc({
+            clientId: authConfig.googleClientId,
+            clientSecret: authConfig.googleClientSecret,
+            redirectUri: `${authConfig.publicUrl}/auth/callback`
+        })
+        : null
+});
+if (!authConfig.adminEmails.length) console.warn('[server] ADMIN_EMAILS is empty; nobody will have admin access');
+const purgeTimer = setInterval(() => {
+    sessions.purgeExpired().catch(error => console.warn(`[server] Unable to purge expired sessions: ${error.message}`));
+}, 60 * 60 * 1000);
+purgeTimer.unref();
 const botSettings = new BotSettings(pool, {
     legacySettingsPath: resolve(dataDir, 'bot-settings.json')
 });
@@ -41,9 +65,9 @@ for (const [id, pins] of Object.entries(await pinBoards.listAll())) {
 for (const id of Object.keys(notificationSettings.listAll())) {
     if (!botIds.has(id)) await notificationSettings.deleteBot(id);
 }
-const controlServer = createControlServer({ manager, savedMessages, pinBoards, notificationSettings, pushNotifications, notificationMonitor });
+const controlServer = createControlServer({ manager, auth, savedMessages, pinBoards, notificationSettings, pushNotifications, notificationMonitor });
 const address = await controlServer.listen();
-console.info(`[server] Listening on ${address.address}:${address.port}`);
+console.info(`[server] Listening on ${address.address}:${address.port} (sign-in: ${authConfig.provider})`);
 console.info(`[server] Loaded ${manager.getSnapshot().length} bot config(s)`);
 void manager.startAllSequential();
 
@@ -52,6 +76,7 @@ async function shutdown(signal) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.info(`[server] ${signal}: stopping bots and HTTP service`);
+    clearInterval(purgeTimer);
     notificationMonitor.close();
     await manager.close();
     await controlServer.close();

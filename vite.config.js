@@ -37,15 +37,22 @@ const localItemIconsPlugin = {
   },
 }
 
+// Local alternative to Google sign-in: with AUTH_PROVIDER=proxy on the server, the dev proxy plays the
+// trusted reverse proxy and sends MINECLANK_DEV_USER as the identity header.
+const devUser = process.env.MINECLANK_DEV_USER
+const devHeaders = devUser ? { 'x-auth-request-user': devUser, 'x-auth-request-email': devUser } : undefined
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), localItemIconsPlugin],
   server: {
     proxy: {
-      '/api': 'http://127.0.0.1:3001',
+      '/api': { target: 'http://127.0.0.1:3001', headers: devHeaders },
+      '/auth': 'http://127.0.0.1:3001',
       '/ws': {
         target: 'ws://127.0.0.1:3001',
         ws: true,
+        headers: devHeaders,
       },
     },
   },

@@ -120,10 +120,35 @@ class FakeSavedMessages {
     }
 }
 
+const testIdentity = { userId: 'user-1', email: 'player@example.com', role: 'user', tokenHash: 'session-1' };
+
+function fakeAuth({ identity = testIdentity, provider = 'google' } = {}) {
+    const listeners = new Map();
+    return {
+        provider,
+        authenticate: async () => identity,
+        createRouter: () => (_request, _response, next) => next(),
+        on: (event, listener) => listeners.set(event, listener),
+        emit: (event, value) => listeners.get(event)?.(value)
+    };
+}
+
+function upgradeStatus(url, origin = 'http://localhost:5173') {
+    return new Promise(resolveStatus => {
+        const socket = new WebSocket(url, { headers: { origin } });
+        socket.once('unexpected-response', (_request, response) => {
+            resolveStatus(response.statusCode);
+            response.resume();
+        });
+        socket.once('error', () => {});
+    });
+}
+
 async function openServer(t, options = {}) {
     const manager = new FakeManager();
     const app = createControlServer({
         manager,
+        auth: fakeAuth(),
         staticDir: 'missing-dist-for-test',
         allowedOrigins: ['http://localhost:5173'],
         ...options
@@ -560,24 +585,32 @@ databaseTest('shares notification settings and validates device actions', async 
     second.close();
 });
 
-test('rejects websocket connections without proxy identity or an allowed origin', async t => {
-    const { url } = await openServer(t, { requireProxyAuth: true });
-    const responseStatus = await new Promise(resolveStatus => {
-        const socket = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
-        socket.once('unexpected-response', (_request, response) => {
-            resolveStatus(response.statusCode);
-            response.resume();
-        });
-        socket.once('error', () => {});
-    });
-    assert.equal(responseStatus, 401);
+test('rejects websocket and API access without a signed-in user', async t => {
+    const { url, origin } = await openServer(t, { auth: fakeAuth({ identity: null }) });
+    assert.equal(await upgradeStatus(url), 401);
+    assert.equal((await fetch(`${origin}/api/bots`)).status, 401);
 });
 
-test('allows same-origin websocket access in production when proxy auth is disabled', async t => {
+test('accepts only configured origins when the proxy provides sign-in', async t => {
+    const { url, origin } = await openServer(t, { auth: fakeAuth({ provider: 'proxy' }) });
+    assert.equal(await upgradeStatus(url, origin), 403);
+});
+
+test('closes sockets whose session was signed out', async t => {
+    const auth = fakeAuth();
+    const { url } = await openServer(t, { auth });
+    const socket = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
+    await nextSocketMessage(socket, 'snapshot');
+    const closed = once(socket, 'close');
+    auth.emit('session-revoked', 'another-session');
+    auth.emit('session-revoked', testIdentity.tokenHash);
+    const [code] = await closed;
+    assert.equal(code, 4001);
+});
+
+test('allows same-origin websocket access in production with Google sign-in', async t => {
     const previousNodeEnv = process.env.NODE_ENV;
-    const previousProxyAuth = process.env.REQUIRE_PROXY_AUTH;
     process.env.NODE_ENV = 'production';
-    process.env.REQUIRE_PROXY_AUTH = 'false';
 
     let server;
     try {
@@ -585,8 +618,6 @@ test('allows same-origin websocket access in production when proxy auth is disab
     } finally {
         if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
         else process.env.NODE_ENV = previousNodeEnv;
-        if (previousProxyAuth === undefined) delete process.env.REQUIRE_PROXY_AUTH;
-        else process.env.REQUIRE_PROXY_AUTH = previousProxyAuth;
     }
 
     const socket = new WebSocket(server.url, { headers: { origin: server.origin } });

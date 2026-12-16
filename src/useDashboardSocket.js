@@ -7,6 +7,8 @@ export function useDashboardSocket(handlers) {
   const socketRef = useRef(null)
   const handleMessage = useEffectEvent(event => createDashboardMessageHandler(handlers)(event))
   const handleClose = useEffectEvent(() => {
+    // The server refuses the socket once the session ends; re-checking it lets the app show the sign-in page.
+    void handlers.onConnectionLost?.()
     handlers.resetPendingState()
     handlers.setSuggestions([])
     handlers.setInventoryActionsOpen(false)

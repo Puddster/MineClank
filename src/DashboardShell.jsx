@@ -11,11 +11,14 @@ import InventoryDropConfirmation from './InventoryDropConfirmation.jsx'
 import PinBoard from './PinBoard.jsx'
 import SavedMessageDialogs from './SavedMessageDialogs.jsx'
 import ThemeToggle from './ThemeToggle.jsx'
+import UserMenu from './UserMenu.jsx'
 
 export default function DashboardShell({
   bots,
   onlineCount,
   selectedBot,
+  user,
+  canSignOut,
   activeTheme,
   toggleTheme,
   connection,
@@ -39,6 +42,7 @@ export default function DashboardShell({
         <div className="topbar-meta">
           <span className="environment"><span className="environment-dot" /> CONTROL PLANE</span>
           <ConnectionStatus connection={connection} />
+          <UserMenu user={user} canSignOut={canSignOut} />
         </div>
       </header>
       <section className="page-heading" id="fleet">

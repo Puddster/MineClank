@@ -17,7 +17,7 @@ Bot profiles, auto-start preferences, and cached Minecraft skin URLs are stored 
 
 Authentication profiles remain separate per bot under `.auth/<id>/`. Mineflayer creates the directory on first login. Use Microsoft authentication for Microsoft accounts; choose offline only for servers that permit offline accounts. Starting a Microsoft-authenticated bot automatically displays a temporary device code in the dashboard when Microsoft authorization is required. From **Settings → Start Microsoft sign-in**, you can stop the bot, clear only its login cache, and start a fresh sign-in. Optional join commands are sent six seconds after each spawn and repeated on reconnect. Each must be a single-line slash command; up to 20 commands of at most 256 characters are accepted.
 
-Device codes are shared only with authenticated dashboard clients and are kept in memory for the active sign-in flow; they are never written to the database or logs. The private OAuth device credential and access tokens are not sent to the browser.
+Device codes are shared only with signed-in dashboard clients and are kept in memory for the active sign-in flow; they are never written to the database or logs. The private OAuth device credential and access tokens are not sent to the browser.
 
 ### Authentication cache
 
@@ -56,11 +56,29 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL printed in the terminal. The development server proxies API and WebSocket traffic to the Node service. Use **Add bot** in the Fleet panel to create the first profile.
+Configure sign-in first (see [Sign-in](#sign-in)); the quickest local option is proxy mode with `MINECLANK_DEV_USER`. Open the Vite URL printed in the terminal. The development server proxies API and WebSocket traffic to the Node service. Use **Add bot** in the Fleet panel to create the first profile.
+
+## Sign-in
+
+Everyone signs in before using the dashboard. Set `ADMIN_EMAILS` to the administrators' addresses; they can always sign in and are given the admin role. Everyone else must match `ALLOWED_EMAILS`, a comma-separated list of exact addresses, `*@example.com` for a whole domain, or `*` for any account. The list is checked at every sign-in, so removing an address stops new sign-ins for it. Accounts are matched by verified email address.
+
+### Google (default)
+
+1. In the Google Cloud console, create an OAuth client of type **Web application**.
+2. Add `<PUBLIC_URL>/auth/callback` as an authorized redirect URI, for example `https://bots.example.net/auth/callback`. For local development add `http://localhost:5173/auth/callback` and set `PUBLIC_URL=http://localhost:5173`.
+3. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `PUBLIC_URL` (the exact browser origin, no path).
+
+Sign-in uses the OpenID Connect authorization code flow with PKCE, state and nonce. Sessions are kept in the database; the browser only holds a random `HttpOnly`, `SameSite=Lax` cookie (`Secure` and `__Host-` prefixed when `PUBLIC_URL` is HTTPS). A session lasts 14 days from its last use and at most 90 days. Signing out ends the session and disconnects its open dashboards.
+
+### Trusted reverse proxy (alternative)
+
+Set `AUTH_PROVIDER=proxy` to let a reverse proxy, such as oauth2-proxy, identify users instead. The server then trusts `PROXY_USER_HEADER` (default `x-auth-request-user`) as the account id and `PROXY_EMAIL_HEADER` (default `x-auth-request-email`, falling back to the user header) as the email address, and applies the same admin and allowlist rules. The proxy must authenticate users, strip any client-supplied identity headers and inject its own; never expose the server directly in this mode. Only origins in `ALLOWED_ORIGINS` may open the WebSocket. `REQUIRE_PROXY_AUTH=true` from earlier versions still selects this mode.
+
+For local development without Google, start the server with `AUTH_PROVIDER=proxy` and run Vite with `MINECLANK_DEV_USER=you@example.com`; the Vite dev proxy then sends that identity, standing in for a real proxy.
 
 ## Production and reverse proxy
 
-Build the client and start the server with `NODE_ENV=production`. Set `HOST`, `PORT`, `ALLOWED_ORIGINS`, and `PROXY_USER_HEADER` in the process environment or a local `.env` file. In production, the server requires the configured proxy identity header on the bot API and WebSocket upgrade by default. Set `REQUIRE_PROXY_AUTH=false` only when access is restricted to a trusted private network; the server will still validate browser origins. Otherwise, the reverse proxy must authenticate users, strip any client-supplied identity header, and inject its own trusted value.
+Build the client and start the server with `NODE_ENV=production`. Set `HOST`, `PORT`, `ALLOWED_ORIGINS` and the sign-in settings above in the process environment or a local `.env` file.
 
 Keep the backend unreachable directly from the LAN or internet. Bind to `127.0.0.1` when the proxy is on the same host; for a container network, bind to the container interface and expose the service only on a private network shared with the proxy. Set `ALLOWED_ORIGINS` to the exact browser origin, including scheme and port where applicable.
 
@@ -74,11 +92,12 @@ npm start
 
 GitHub Actions runs tests, lint, and the frontend build on pull requests to `main`. It builds the Docker image for those checks and publishes it to `ghcr.io/puddster/mineclank` on pushes to `main` and version tags matching `v*`.
 
-By default, the example Compose file expects a reverse proxy that authenticates users, strips any client-supplied identity header, and injects the trusted `x-auth-request-user` header. For a trusted LAN-only deployment without proxy authentication, set `REQUIRE_PROXY_AUTH=false` in `.env` and keep the service restricted to that private network. Set the exact dashboard origin in `ALLOWED_ORIGINS`:
+The example Compose file uses Google sign-in by default; put `PUBLIC_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ADMIN_EMAILS` and optionally `ALLOWED_EMAILS` in `.env` (or set `AUTH_PROVIDER=proxy` behind an authenticating proxy). Set the exact dashboard origin in `ALLOWED_ORIGINS`:
 
 ```sh
 docker network create proxy
-printf 'ALLOWED_ORIGINS=https://bots.example.net\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
+printf 'ALLOWED_ORIGINS=https://bots.example.net\nPUBLIC_URL=https://bots.example.net\nADMIN_EMAILS=you@example.net\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
+# then add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to .env
 docker compose -f docker-compose.example.yml pull
 docker compose -f docker-compose.example.yml up -d
 ```

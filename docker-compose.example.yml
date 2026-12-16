@@ -6,9 +6,15 @@ services:
       NODE_ENV: production
       HOST: 0.0.0.0
       PORT: 3001
-      REQUIRE_PROXY_AUTH: ${REQUIRE_PROXY_AUTH:-true}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:?Set ALLOWED_ORIGINS in .env}
+      AUTH_PROVIDER: ${AUTH_PROVIDER:-google}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:?Set ADMIN_EMAILS in .env}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
       PROXY_USER_HEADER: ${PROXY_USER_HEADER:-x-auth-request-user}
+      PROXY_EMAIL_HEADER: ${PROXY_EMAIL_HEADER:-x-auth-request-email}
       PUSH_VAPID_SUBJECT: ${PUSH_VAPID_SUBJECT:-mailto:admin@localhost}
       DATABASE_URL: postgres://mineclank:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/mineclank
     depends_on:

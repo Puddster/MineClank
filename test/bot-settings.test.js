@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { join } from 'node:path';
 import { BotSettings } from '../server/bot-settings.js';
-import { runMigrations } from '../server/database.js';
+import { listMigrations, runMigrations } from '../server/database.js';
 import { createTestPool, databaseTest } from './helpers/postgres.js';
 
 const profile = (username, host = 'server.test') => ({
@@ -81,7 +81,9 @@ databaseTest('migrations are recorded and only applied once', async t => {
     const pool = await createTestPool(t);
     assert.deepEqual(await runMigrations(pool, { logger: {} }), []);
     const { rows } = await pool.query('SELECT version, name FROM schema_migrations ORDER BY version');
-    assert.deepEqual(rows, [{ version: 1, name: '001_initial.sql' }]);
+    const expected = (await listMigrations()).map(({ version, name }) => ({ version, name }));
+    assert.equal(expected[0].name, '001_initial.sql');
+    assert.deepEqual(rows, expected);
 });
 
 databaseTest('validates profiles and auto-start values before saving', async t => {

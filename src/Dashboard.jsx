@@ -2,7 +2,6 @@ import { useRef, useState } from 'react'
 import { createRequestId, pushNotificationsAvailable } from './client.js'
 import { availableTabOrFirst, DEFAULT_TAB_ORDER, firstAvailableTab, moveTab, readTabOrder, saveTabOrder } from './tab-order.js'
 import DashboardShell from './DashboardShell.jsx'
-import { useDashboardTheme } from './useDashboardTheme.js'
 import { useBotProfileController } from './useBotProfileController.js'
 import { useCommandDraft } from './useCommandDraft.js'
 import { useCommandController } from './useCommandController.js'
@@ -11,8 +10,8 @@ import { formatOnlinePlayerDisplayName } from './online-player-display-name.js'
 import { useDashboardSocket } from './useDashboardSocket.js'
 import './Dashboard.css'
 
-function Dashboard() {
-  const { activeTheme, toggleTheme } = useDashboardTheme()
+function Dashboard({ user, canSignOut, theme, onConnectionLost }) {
+  const { activeTheme, toggleTheme } = theme
   const [bots, setBots] = useState([])
   const [selectedId, setSelectedId] = useState(null)
   const [pending, setPending] = useState({})
@@ -92,6 +91,7 @@ function Dashboard() {
     pendingCallbacksRef,
     completionRequestRef,
     openWindowsRef,
+    onConnectionLost,
     resetPendingState: () => {
       Object.values(pendingCallbacksRef.current).forEach(({ reject }) => reject(new Error('Control service is offline')))
       pendingCallbacksRef.current = {}
@@ -198,6 +198,8 @@ function Dashboard() {
     bots={bots}
     onlineCount={onlineCount}
     selectedBot={selectedBot}
+    user={user}
+    canSignOut={canSignOut}
     activeTheme={activeTheme}
     toggleTheme={toggleTheme}
     connection={connection}

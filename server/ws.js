@@ -20,14 +20,6 @@ function rejectUpgrade(socket, status, message) {
     socket.destroy();
 }
 
-function defaultRequireProxyAuth() {
-    const setting = process.env.REQUIRE_PROXY_AUTH;
-    if (setting === 'true') return true;
-    if (setting === 'false') return false;
-    if (setting === undefined) return process.env.NODE_ENV === 'production';
-    throw new Error('REQUIRE_PROXY_AUTH must be "true" or "false".');
-}
-
 export function createControlServer({
     manager,
     savedMessages,
@@ -35,8 +27,7 @@ export function createControlServer({
     notificationSettings,
     pushNotifications,
     notificationMonitor,
-    requireProxyAuth = defaultRequireProxyAuth(),
-    proxyUserHeader = (process.env.PROXY_USER_HEADER || 'x-auth-request-user').toLowerCase(),
+    auth,
     allowedOrigins = process.env.ALLOWED_ORIGINS
         ? process.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim()).filter(Boolean)
         : (process.env.NODE_ENV === 'production' ? [] : ['http://localhost:5173', 'http://127.0.0.1:5173']),
@@ -44,8 +35,13 @@ export function createControlServer({
     localItemIconsDir = resolve(projectRoot, 'public', 'item-icons')
 } = {}) {
     if (!manager) throw new Error('A bot manager is required');
+    if (!auth?.authenticate || !auth.createRouter) throw new Error('An authentication service is required');
+    // With proxy sign-in only the configured origins are accepted, as before.
+    const strictOrigins = auth.provider === 'proxy';
 
     const app = express();
+    app.set('trust proxy', 'loopback, linklocal, uniquelocal');
+    app.disable('x-powered-by');
     const server = createServer(app);
     const webSockets = new WebSocketServer({ noServer: true, maxPayload: requestLimit });
     const originSet = new Set(allowedOrigins);
@@ -69,11 +65,10 @@ export function createControlServer({
     };
     const actionHandlers = createActionHandlers({ manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings });
 
-    const isAuthenticated = request => !requireProxyAuth || Boolean(request.headers[proxyUserHeader]);
     const validOrigin = (origin, request) => {
         if (typeof origin !== 'string') return false;
         if (originSet.has(origin)) return true;
-        if (requireProxyAuth) return false;
+        if (strictOrigins) return false;
 
         try {
             const originUrl = new URL(origin);
@@ -87,10 +82,16 @@ export function createControlServer({
     app.get('/api/health', (_request, response) => {
         response.json({ ok: true });
     });
-    app.get('/api/bots', (request, response) => {
-        if (!isAuthenticated(request)) return response.sendStatus(401);
-        response.json({ bots: manager.getSnapshot() });
+    app.use(auth.createRouter({ validOrigin }));
+    app.get('/api/bots', async (request, response, next) => {
+        try {
+            if (!await auth.authenticate(request)) return response.sendStatus(401);
+            response.json({ bots: manager.getSnapshot() });
+        } catch (error) {
+            next(error);
+        }
     });
+    app.use(['/api', '/auth'], (_request, response) => response.sendStatus(404));
 
     app.use('/item-icons', express.static(localItemIconsDir));
     app.use(express.static(staticDir));
@@ -98,16 +99,34 @@ export function createControlServer({
         if (existsSync(indexFile)) return response.sendFile(indexFile);
         response.sendStatus(404);
     });
+    app.use((error, _request, response, _next) => {
+        console.error(`[server] Request failed: ${error.message}`);
+        if (!response.headersSent) response.sendStatus(500);
+    });
 
-    server.on('upgrade', (request, socket, head) => {
+    server.on('upgrade', async (request, socket, head) => {
         const path = new URL(request.url || '/', 'http://localhost').pathname;
         if (path !== '/ws') return rejectUpgrade(socket, 404, 'Not Found');
-        if (!isAuthenticated(request)) return rejectUpgrade(socket, 401, 'Unauthorized');
         if (!validOrigin(request.headers.origin, request)) return rejectUpgrade(socket, 403, 'Forbidden');
+        let identity;
+        try {
+            identity = await auth.authenticate(request);
+        } catch (error) {
+            console.error(`[server] Unable to authenticate WebSocket: ${error.message}`);
+            return rejectUpgrade(socket, 503, 'Service Unavailable');
+        }
+        if (!identity) return rejectUpgrade(socket, 401, 'Unauthorized');
 
         webSockets.handleUpgrade(request, socket, head, client => {
+            client.identity = identity;
             webSockets.emit('connection', client, request);
         });
+    });
+
+    auth.on?.('session-revoked', tokenHash => {
+        for (const client of webSockets.clients) {
+            if (client.identity?.tokenHash === tokenHash) client.close(4001, 'Signed out');
+        }
     });
 
     const sendInitialState = async socket => {
