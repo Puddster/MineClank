@@ -45,9 +45,12 @@ export class NotificationMonitor {
         this.states.delete(id);
     }
 
+    // Only the bot's owner is notified; a bot with no owner yet notifies nobody.
     notify(id, body) {
-        const bot = this.manager.getSnapshot().find(item => item.id === id);
-        void this.push.broadcast({ title: `MineClank: ${String(bot?.username || id).slice(0, 80)}`, body: String(body).slice(0, 300) }).catch(() => {});
+        const ownerId = this.manager.ownerOf(id);
+        if (!ownerId) return;
+        const bot = this.manager.getBot(id);
+        void this.push.sendToUser(ownerId, { title: `MineClank: ${String(bot?.username || id).slice(0, 80)}`, body: String(body).slice(0, 300) }).catch(() => {});
     }
 
     crossing(id, key, active, body) {

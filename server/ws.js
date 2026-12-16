@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createActionHandlers } from './ws-actions.js';
+import { createActionDispatcher } from './ws-actions.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const distDir = resolve(projectRoot, 'dist');
@@ -45,25 +45,31 @@ export function createControlServer({
     const server = createServer(app);
     const webSockets = new WebSocketServer({ noServer: true, maxPayload: requestLimit });
     const originSet = new Set(allowedOrigins);
-    const broadcastSavedMessages = async () => {
-        const payload = JSON.stringify({ type: 'saved-messages:update', messages: await savedMessages.list() });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
+    // Sockets are indexed by the user whose data they show; events go only to that user's sockets.
+    const socketsByUser = new Map();
+    const sendToUser = (userId, payload) => {
+        if (!userId) return;
+        const message = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        for (const client of socketsByUser.get(userId) || []) {
+            if (client.readyState === WebSocket.OPEN) client.send(message);
         }
     };
-    const broadcastPinBoard = async id => {
-        const payload = JSON.stringify({ type: 'pin-board:update', id, pins: await pinBoards.list(id) });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
-        }
+    const sendToBotOwner = (botId, payload) => sendToUser(manager.ownerOf(botId), payload);
+    const userBotIds = userId => new Set(manager.getSnapshot(userId).map(bot => bot.id));
+    const notificationSnapshot = userId => {
+        const botIds = userBotIds(userId);
+        return Object.fromEntries(Object.entries(notificationSettings.listAll()).filter(([id]) => botIds.has(id)));
+    };
+    const broadcastSavedMessages = async userId => {
+        sendToUser(userId, { type: 'saved-messages:update', messages: await savedMessages.list(userId) });
+    };
+    const broadcastPinBoard = async (id, ownerId = manager.ownerOf(id)) => {
+        sendToUser(ownerId, { type: 'pin-board:update', id, pins: await pinBoards.list(id) });
     };
     const broadcastNotificationSettings = id => {
-        const payload = JSON.stringify({ type: 'notification-settings:update', id, settings: notificationSettings.get(id) });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
-        }
+        sendToBotOwner(id, { type: 'notification-settings:update', id, settings: notificationSettings.get(id) });
     };
-    const actionHandlers = createActionHandlers({ manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings });
+    const dispatcher = createActionDispatcher({ manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings });
 
     const validOrigin = (origin, request) => {
         if (typeof origin !== 'string') return false;
@@ -85,8 +91,9 @@ export function createControlServer({
     app.use(auth.createRouter({ validOrigin }));
     app.get('/api/bots', async (request, response, next) => {
         try {
-            if (!await auth.authenticate(request)) return response.sendStatus(401);
-            response.json({ bots: manager.getSnapshot() });
+            const identity = await auth.authenticate(request);
+            if (!identity) return response.sendStatus(401);
+            response.json({ bots: manager.getSnapshot(identity.userId) });
         } catch (error) {
             next(error);
         }
@@ -119,6 +126,8 @@ export function createControlServer({
 
         webSockets.handleUpgrade(request, socket, head, client => {
             client.identity = identity;
+            // userId is whose data the socket sees; actorId is who is acting (they differ only when impersonating).
+            client.context = { actorId: identity.userId, userId: identity.userId, role: identity.role, impersonating: false, readOnly: false };
             webSockets.emit('connection', client, request);
         });
     });
@@ -130,16 +139,25 @@ export function createControlServer({
     });
 
     const sendInitialState = async socket => {
-        sendJson(socket, { type: 'snapshot', bots: manager.getSnapshot() });
-        const [messages, boards] = await Promise.all([savedMessages?.list(), pinBoards?.listAll()]);
+        const { userId } = socket.context;
+        sendJson(socket, { type: 'snapshot', bots: manager.getSnapshot(userId) });
+        const [messages, boards] = await Promise.all([savedMessages?.list(userId), pinBoards?.listAll(userId)]);
         if (savedMessages) sendJson(socket, { type: 'saved-messages:snapshot', messages });
         if (pinBoards) sendJson(socket, { type: 'pin-boards:snapshot', boards });
         if (notificationSettings && pushNotifications) {
-            sendJson(socket, { type: 'notification-settings:snapshot', settings: notificationSettings.listAll(), publicKey: pushNotifications.publicKey });
+            sendJson(socket, { type: 'notification-settings:snapshot', settings: notificationSnapshot(userId), publicKey: pushNotifications.publicKey });
         }
     };
 
     webSockets.on('connection', socket => {
+        const { userId } = socket.context;
+        if (!socketsByUser.has(userId)) socketsByUser.set(userId, new Set());
+        socketsByUser.get(userId).add(socket);
+        socket.on('close', () => {
+            const sockets = socketsByUser.get(userId);
+            sockets?.delete(socket);
+            if (sockets?.size === 0) socketsByUser.delete(userId);
+        });
         // Requests wait for the initial snapshots so clients never see an update before the state it changes.
         const ready = sendInitialState(socket).catch(error => {
             console.error(`[server] Unable to load initial state: ${error.message}`);
@@ -157,9 +175,7 @@ export function createControlServer({
                     throw new Error('Request must be a JSON object');
                 }
 
-                const handler = actionHandlers.get(request.type);
-                if (!handler) throw new Error('Unsupported action');
-                const result = await handler(request);
+                const result = await dispatcher.dispatch(socket.context, request);
                 if (request.type === 'bot:complete') {
                     sendJson(socket, { ...result, requestId });
                     return;
@@ -171,30 +187,13 @@ export function createControlServer({
         });
     });
 
-    manager.on('bot-state', bot => {
-        const payload = JSON.stringify({ type: 'bot:state', bot });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
-        }
+    manager.on('bot-state', bot => sendToBotOwner(bot.id, { type: 'bot:state', bot }));
+    // Each signed-in user gets a snapshot of their own bots only.
+    manager.on('snapshot', () => {
+        for (const userId of socketsByUser.keys()) sendToUser(userId, { type: 'snapshot', bots: manager.getSnapshot(userId) });
     });
-    manager.on('snapshot', bots => {
-        const payload = JSON.stringify({ type: 'snapshot', bots });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
-        }
-    });
-    manager.on('bot-log', event => {
-        const payload = JSON.stringify({ type: 'bot:log', ...event });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
-        }
-    });
-    manager.on('bot-direct-message', event => {
-        const payload = JSON.stringify({ type: 'bot:direct-message', ...event });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
-        }
-    });
+    manager.on('bot-log', event => sendToBotOwner(event.id, { type: 'bot:log', ...event }));
+    manager.on('bot-direct-message', event => sendToBotOwner(event.id, { type: 'bot:direct-message', ...event }));
     manager.on('bot-authentication', event => {
         const authentication = {
             status: event.authentication?.status,
@@ -211,14 +210,7 @@ export function createControlServer({
                 ? { error: event.authentication.error }
                 : {})
         };
-        const payload = JSON.stringify({
-            type: 'bot:authentication',
-            id: event.id,
-            authentication
-        });
-        for (const client of webSockets.clients) {
-            if (client.readyState === WebSocket.OPEN) client.send(payload);
-        }
+        sendToBotOwner(event.id, { type: 'bot:authentication', id: event.id, authentication });
     });
 
     return {

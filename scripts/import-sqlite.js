@@ -46,7 +46,7 @@ function readSource() {
 }
 
 async function assertEmpty(client) {
-    const tables = ['app_metadata', 'bot_profiles', 'bot_skin_cache', 'saved_messages', 'pin_board_items', 'notification_settings', 'push_subscriptions'];
+    const tables = ['app_metadata', 'bots', 'bot_skin_cache', 'saved_messages', 'pin_board_items', 'notification_settings', 'push_subscriptions'];
     for (const table of tables) {
         const { rowCount } = await client.query(`SELECT 1 FROM ${table} LIMIT 1`);
         if (rowCount) {
@@ -59,8 +59,15 @@ async function importSource(client, source) {
     for (const row of source.metadata) {
         await client.query('INSERT INTO app_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING', [row.key, row.value]);
     }
+    // Imported bots get UUIDs and no owner; the first ADMIN_EMAILS user takes them over at sign-in,
+    // and the server moves their .auth/<old id> token folders to .auth/<uuid>.
+    const botIds = new Map();
     for (const row of source.profiles) {
-        await client.query('INSERT INTO bot_profiles (id, profile, auto_start) VALUES ($1, $2::jsonb, $3)', [row.id, row.profile, Boolean(row.autoStart)]);
+        const { rows } = await client.query(
+            'INSERT INTO bots (slug, profile, auto_start, legacy_auth_dir) VALUES ($1, $2::jsonb, $3, $1) RETURNING id',
+            [row.id, row.profile, Boolean(row.autoStart)]
+        );
+        botIds.set(row.id, rows[0].id);
     }
     for (const row of source.skins) {
         await client.query(`
@@ -75,10 +82,12 @@ async function importSource(client, source) {
         );
     }
     for (const row of source.pins) {
-        await client.query('INSERT INTO pin_board_items (bot_id, type, ref, position) VALUES ($1, $2, $3, $4)', [row.botId, row.type, row.ref, row.position]);
+        if (!botIds.has(row.botId)) continue;
+        await client.query('INSERT INTO pin_board_items (bot_id, type, ref, position) VALUES ($1, $2, $3, $4)', [botIds.get(row.botId), row.type, row.ref, row.position]);
     }
     for (const row of source.notifications) {
-        await client.query('INSERT INTO notification_settings (bot_id, settings) VALUES ($1, $2::jsonb)', [row.botId, row.settings]);
+        if (!botIds.has(row.botId)) continue;
+        await client.query('INSERT INTO notification_settings (bot_id, settings) VALUES ($1, $2::jsonb)', [botIds.get(row.botId), row.settings]);
     }
     for (const row of source.subscriptions) {
         await client.query('INSERT INTO push_subscriptions (endpoint, subscription) VALUES ($1, $2::jsonb)', [row.endpoint, row.subscription]);

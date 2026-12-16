@@ -80,24 +80,29 @@ export class NotificationSettings {
         return this.getMetadata(key);
     }
 
-    async saveSubscription(subscription) {
-        await this.pool.query(
-            'INSERT INTO push_subscriptions (endpoint, subscription) VALUES ($1, $2) ON CONFLICT (endpoint) DO UPDATE SET subscription = excluded.subscription',
-            [subscription.endpoint, subscription]
-        );
+    // A device belongs to whoever subscribed it last, so a shared browser follows the signed-in user.
+    async saveSubscription(userId, subscription) {
+        await this.pool.query(`
+            INSERT INTO push_subscriptions (endpoint, subscription, user_id) VALUES ($1, $2, $3)
+            ON CONFLICT (endpoint) DO UPDATE SET subscription = excluded.subscription, user_id = excluded.user_id
+        `, [subscription.endpoint, subscription, userId]);
     }
 
-    async getSubscription(endpoint) {
-        const { rows } = await this.pool.query('SELECT subscription FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+    async getSubscription(userId, endpoint) {
+        const { rows } = await this.pool.query('SELECT subscription FROM push_subscriptions WHERE endpoint = $1 AND user_id = $2', [endpoint, userId]);
         return rows[0]?.subscription ?? null;
     }
 
-    async listSubscriptions() {
-        const { rows } = await this.pool.query('SELECT subscription FROM push_subscriptions ORDER BY endpoint');
+    async listSubscriptions(userId) {
+        const { rows } = await this.pool.query('SELECT subscription FROM push_subscriptions WHERE user_id = $1 ORDER BY endpoint', [userId]);
         return rows.map(row => row.subscription);
     }
 
-    async deleteSubscription(endpoint) {
+    async deleteSubscription(userId, endpoint) {
+        await this.pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id = $2', [endpoint, userId]);
+    }
+
+    async deleteExpiredSubscription(endpoint) {
         await this.pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
     }
 }

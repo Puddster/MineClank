@@ -68,7 +68,7 @@ export default function BotSettingsView({
           <p>Manage the configuration stored for this bot. Updating or deleting an online bot stops it first.</p>
         </div>
         <div className="bot-profile-summary">
-          <span><strong>Bot ID</strong>{selectedBot.id}</span>
+          <span><strong>Bot name</strong>{selectedBot.slug}</span>
           <span><strong>Username</strong>{selectedBot.profile.username}</span>
           <span><strong>Server</strong>{selectedBot.profile.host}:{selectedBot.profile.port}</span>
           <span><strong>Authentication</strong>{selectedBot.profile.auth}</span>

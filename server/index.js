@@ -21,6 +21,9 @@ const pool = createPool();
 await runMigrations(pool);
 const users = new Users(pool, authConfig);
 const sessions = new Sessions(pool);
+const maxBotsPerUser = Number(process.env.MAX_BOTS_PER_USER ?? 10);
+if (!Number.isInteger(maxBotsPerUser) || maxBotsPerUser < 0) throw new Error('MAX_BOTS_PER_USER must be a whole number (0 = no limit)');
+let manager = null;
 const auth = createAuth({
     config: authConfig,
     users,
@@ -32,7 +35,11 @@ const auth = createAuth({
             clientSecret: authConfig.googleClientSecret,
             redirectUri: `${authConfig.publicUrl}/auth/callback`
         })
-        : null
+        : null,
+    // The legacy owner's first sign-in takes over bots that were created before user accounts.
+    onSignIn: user => {
+        if (user.claimedBotIds?.length) manager?.assignOwner(user.claimedBotIds, user.id);
+    }
 });
 if (!authConfig.adminEmails.length) console.warn('[server] ADMIN_EMAILS is empty; nobody will have admin access');
 const purgeTimer = setInterval(() => {
@@ -40,31 +47,29 @@ const purgeTimer = setInterval(() => {
 }, 60 * 60 * 1000);
 purgeTimer.unref();
 const botSettings = new BotSettings(pool, {
-    legacySettingsPath: resolve(dataDir, 'bot-settings.json')
+    legacySettingsPath: resolve(dataDir, 'bot-settings.json'),
+    maxBotsPerUser
 });
-const manager = new BotManager({
+manager = new BotManager({
     configDir: resolve(projectRoot, 'configs', 'bots'),
     authDir: resolve(projectRoot, '.auth'),
     botSettings
 });
 await manager.initialize();
+const claimed = await users.claimLegacyForExistingOwner();
+manager.assignOwner(claimed.botIds, claimed.userId);
+const unowned = manager.getSnapshot().filter(bot => !manager.ownerOf(bot.id)).length;
+if (unowned) {
+    console.warn(`[server] ${unowned} bot(s) have no owner yet; they are assigned to ${users.legacyOwnerEmail || 'the first ADMIN_EMAILS user'} at their next sign-in`);
+}
 const savedMessages = new SavedMessages(pool);
 const pinBoards = new PinBoards(pool);
 const notificationSettings = new NotificationSettings(pool);
 await notificationSettings.load();
 const pushNotifications = await new PushNotifications(notificationSettings, { subject: process.env.PUSH_VAPID_SUBJECT || 'mailto:admin@localhost' }).initialize();
 const notificationMonitor = new NotificationMonitor(manager, notificationSettings, pushNotifications);
-const botIds = new Set(manager.getSnapshot().map(bot => bot.id));
-const messageIds = new Set((await savedMessages.list()).map(message => message.id));
-for (const [id, pins] of Object.entries(await pinBoards.listAll())) {
-    if (!botIds.has(id)) await pinBoards.deleteBot(id);
-    else for (const pin of pins) {
-        if (pin.type === 'message' && !messageIds.has(pin.ref)) await pinBoards.set(id, pin, false);
-    }
-}
-for (const id of Object.keys(notificationSettings.listAll())) {
-    if (!botIds.has(id)) await notificationSettings.deleteBot(id);
-}
+// Pins and notification settings are removed with their bot by the database; message pins are not.
+await pinBoards.deleteOrphanMessagePins();
 const controlServer = createControlServer({ manager, auth, savedMessages, pinBoards, notificationSettings, pushNotifications, notificationMonitor });
 const address = await controlServer.listen();
 console.info(`[server] Listening on ${address.address}:${address.port} (sign-in: ${authConfig.provider})`);

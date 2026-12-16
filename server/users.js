@@ -44,6 +44,33 @@ export class Users {
         this.pool = requirePool(pool, 'users');
         this.adminEmails = new Set(adminEmails.map(email => email.toLowerCase()));
         this.allowedEmails = allowedEmails;
+        // Data from before user accounts existed belongs to the first listed admin.
+        this.legacyOwnerEmail = adminEmails[0]?.toLowerCase() ?? null;
+    }
+
+    // Assigns unowned bots, saved messages and push devices to the user. A slug the user already
+    // uses gets a suffix so the per-owner unique index holds.
+    async claimLegacy(client, userId) {
+        const { rows } = await client.query(`
+            UPDATE bots b SET owner_id = $1,
+                slug = CASE WHEN EXISTS (SELECT 1 FROM bots o WHERE o.owner_id = $1 AND lower(o.slug) = lower(b.slug))
+                    THEN left(b.slug, 39) || '-' || left(b.id::text, 8) ELSE b.slug END
+            WHERE b.owner_id IS NULL
+            RETURNING b.id
+        `, [userId]);
+        await client.query('UPDATE saved_messages SET owner_id = $1 WHERE owner_id IS NULL', [userId]);
+        await client.query('UPDATE push_subscriptions SET user_id = $1 WHERE user_id IS NULL', [userId]);
+        return rows.map(row => row.id);
+    }
+
+    // At startup, so a restart after the legacy owner's first sign-in keeps everything assigned.
+    async claimLegacyForExistingOwner() {
+        if (!this.legacyOwnerEmail) return { userId: null, botIds: [] };
+        return withTransaction(this.pool, async client => {
+            const { rows } = await client.query('SELECT id FROM users WHERE email = $1', [this.legacyOwnerEmail]);
+            if (!rows.length) return { userId: null, botIds: [] };
+            return { userId: rows[0].id, botIds: await this.claimLegacy(client, rows[0].id) };
+        });
     }
 
     isAdminEmail(email) {
@@ -96,7 +123,10 @@ export class Users {
             `, [userId, cleanText(displayName, 120), cleanAvatarUrl(avatarUrl), this.isAdminEmail(email)]);
             const user = rows[0];
             if (user.status !== 'active') throw new AuthError('blocked', 'This account has been blocked');
-            return user;
+            const claimedBotIds = String(email).toLowerCase() === this.legacyOwnerEmail
+                ? await this.claimLegacy(client, user.id)
+                : [];
+            return { ...user, claimedBotIds };
         });
     }
 

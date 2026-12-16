@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { parseConfig } from './config-loader.js';
 import { requirePool, withTransaction } from './database.js';
 import { DEFAULT_QUICK_COMMANDS } from '../shared/quick-commands.js';
@@ -29,12 +30,36 @@ function parseLegacyAutoStart(filePath) {
     return settings.autoStart;
 }
 
+const botColumns = 'id, slug, owner_id AS "ownerId", profile, auto_start AS "autoStart", legacy_auth_dir AS "legacyAuthDir"';
+
+export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Profiles are validated under their slug; the bot's UUID names its Microsoft token folder.
+function toConfig(row, authDir) {
+    return {
+        ...parseConfig(row.slug, JSON.stringify(row.profile), authDir),
+        id: row.id,
+        slug: row.slug,
+        ownerId: row.ownerId ?? null,
+        legacyAuthDir: row.legacyAuthDir ?? null,
+        profilesFolder: resolve(authDir, row.id),
+        autoStart: row.autoStart
+    };
+}
+
+function requireBotId(id) {
+    if (typeof id !== 'string' || !uuidPattern.test(id)) throw new Error(`Unknown bot: ${id}`);
+    return id;
+}
+
 export class BotSettings {
-    constructor(pool, { legacySettingsPath = null } = {}) {
+    constructor(pool, { legacySettingsPath = null, maxBotsPerUser = 10 } = {}) {
         this.pool = requirePool(pool, 'bot settings');
         this.legacySettingsPath = legacySettingsPath;
+        this.maxBotsPerUser = maxBotsPerUser;
     }
 
+    // Imported profiles have no owner until the legacy owner signs in (see Users.claimLegacy).
     async importLegacyProfiles(configs) {
         const autoStart = parseLegacyAutoStart(this.legacySettingsPath);
         return withTransaction(this.pool, async client => {
@@ -44,10 +69,11 @@ export class BotSettings {
             );
             if (!marked.rowCount) return false;
             for (const config of configs) {
-                await client.query(
-                    'INSERT INTO bot_profiles (id, profile, auto_start) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING',
-                    [config.id, storedProfile(config), autoStart[config.id] !== false]
-                );
+                await client.query(`
+                    INSERT INTO bots (slug, profile, auto_start, legacy_auth_dir)
+                    SELECT $1, $2, $3, $1
+                    WHERE NOT EXISTS (SELECT 1 FROM bots WHERE owner_id IS NULL AND lower(slug) = lower($1))
+                `, [config.id, storedProfile(config), autoStart[config.id] !== false]);
             }
             return true;
         });
@@ -59,59 +85,69 @@ export class BotSettings {
     }
 
     async listProfiles(authDir) {
-        const { rows } = await this.pool.query(
-            'SELECT id, profile, auto_start AS "autoStart" FROM bot_profiles ORDER BY lower(id), id'
-        );
-        return rows.map(row => ({
-            ...parseConfig(row.id, JSON.stringify(row.profile), authDir),
-            autoStart: row.autoStart
-        }));
+        const { rows } = await this.pool.query(`SELECT ${botColumns} FROM bots ORDER BY lower(slug), created_at, id`);
+        return rows.map(row => toConfig(row, authDir));
     }
 
     async getAutoStart(id) {
-        const { rows } = await this.pool.query('SELECT auto_start AS "autoStart" FROM bot_profiles WHERE id = $1', [id]);
+        const { rows } = await this.pool.query('SELECT auto_start AS "autoStart" FROM bots WHERE id = $1', [requireBotId(id)]);
         if (!rows.length) throw new Error(`Unknown bot: ${id}`);
         return rows[0].autoStart;
     }
 
-    async createProfile(id, profile, autoStart, authDir) {
+    async createProfile(ownerId, slug, profile, autoStart, authDir) {
         const newProfile = profile?.quickCommands === undefined
             ? { ...profile, quickCommands: DEFAULT_QUICK_COMMANDS }
             : profile;
-        const config = parseConfig(id, JSON.stringify(newProfile), authDir);
+        const config = parseConfig(slug, JSON.stringify(newProfile), authDir);
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        try {
-            await this.pool.query(
-                'INSERT INTO bot_profiles (id, profile, auto_start) VALUES ($1, $2, $3)',
-                [id, storedProfile(config), autoStart]
-            );
-        } catch (error) {
-            if (error.code === '23505') throw new Error(`Bot already exists: ${id}`);
-            throw error;
-        }
-        return { ...config, autoStart };
+        if (typeof ownerId !== 'string' || !uuidPattern.test(ownerId)) throw new Error('A bot owner is required');
+        return withTransaction(this.pool, async client => {
+            // Serialises creates per owner so the limit cannot be raced past.
+            await client.query("SELECT pg_advisory_xact_lock(hashtext('bots:' || $1))", [ownerId]);
+            const { rows: [{ count }] } = await client.query('SELECT count(*)::int AS count FROM bots WHERE owner_id = $1', [ownerId]);
+            if (this.maxBotsPerUser > 0 && count >= this.maxBotsPerUser) {
+                throw new Error(`You can have at most ${this.maxBotsPerUser} bots`);
+            }
+            try {
+                const { rows } = await client.query(
+                    `INSERT INTO bots (owner_id, slug, profile, auto_start) VALUES ($1, $2, $3, $4) RETURNING ${botColumns}`,
+                    [ownerId, slug, storedProfile(config), autoStart]
+                );
+                return toConfig(rows[0], authDir);
+            } catch (error) {
+                if (error.code === '23505') throw new Error(`Bot already exists: ${slug}`);
+                throw error;
+            }
+        });
     }
 
     async updateProfile(id, profile, autoStart, authDir) {
-        const config = parseConfig(id, JSON.stringify(profile), authDir);
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        const result = await this.pool.query(
-            'UPDATE bot_profiles SET profile = $1, auto_start = $2 WHERE id = $3',
+        const { rows: [current] } = await this.pool.query('SELECT slug FROM bots WHERE id = $1', [requireBotId(id)]);
+        if (!current) throw new Error(`Unknown bot: ${id}`);
+        const config = parseConfig(current.slug, JSON.stringify(profile), authDir);
+        const { rows } = await this.pool.query(
+            `UPDATE bots SET profile = $1, auto_start = $2 WHERE id = $3 RETURNING ${botColumns}`,
             [storedProfile(config), autoStart, id]
         );
-        if (!result.rowCount) throw new Error(`Unknown bot: ${id}`);
-        return { ...config, autoStart };
+        if (!rows.length) throw new Error(`Unknown bot: ${id}`);
+        return toConfig(rows[0], authDir);
     }
 
     async setAutoStart(id, enabled) {
         if (typeof enabled !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        const result = await this.pool.query('UPDATE bot_profiles SET auto_start = $1 WHERE id = $2', [enabled, id]);
+        const result = await this.pool.query('UPDATE bots SET auto_start = $1 WHERE id = $2', [enabled, requireBotId(id)]);
         if (!result.rowCount) throw new Error(`Unknown bot: ${id}`);
     }
 
     async deleteProfile(id) {
-        const result = await this.pool.query('DELETE FROM bot_profiles WHERE id = $1', [id]);
+        const result = await this.pool.query('DELETE FROM bots WHERE id = $1', [requireBotId(id)]);
         if (!result.rowCount) throw new Error(`Unknown bot: ${id}`);
+    }
+
+    async clearLegacyAuthDir(id) {
+        await this.pool.query('UPDATE bots SET legacy_auth_dir = NULL WHERE id = $1', [requireBotId(id)]);
     }
 
     async getCachedSkin(username) {

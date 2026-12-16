@@ -9,17 +9,28 @@ import { createControlServer } from '../server/ws.js';
 import { PinBoards } from '../server/pin-boards.js';
 import { NotificationSettings, defaultNotificationSettings } from '../server/notification-settings.js';
 import { PushNotifications } from '../server/push-notifications.js';
-import { createTestPool, databaseTest } from './helpers/postgres.js';
+import { BOT_NOT_FOUND, createActionHandlers, dispatchAction, PERMISSIONS, SCOPES } from '../server/ws-actions.js';
+import { createTestPool, databaseTest, insertBot, insertUser } from './helpers/postgres.js';
+
+const USER_ID = '11111111-1111-4111-8111-111111111111';
+const OTHER_USER_ID = '22222222-2222-4222-8222-222222222222';
+const ALPHA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const BETA = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
 class FakeManager extends EventEmitter {
     constructor() {
         super();
-        this.bots = [{ id: 'alpha', username: 'Alpha', status: 'online', autoStart: true, logs: [] }];
+        this.bots = [{ id: ALPHA, slug: 'alpha', username: 'Alpha', status: 'online', autoStart: true, logs: [] }];
+        this.owners = new Map([[ALPHA, USER_ID]]);
         this.commands = [];
     }
 
-    getSnapshot() {
-        return this.bots;
+    getSnapshot(ownerId) {
+        return ownerId === undefined ? this.bots : this.bots.filter(bot => this.owners.get(bot.id) === ownerId);
+    }
+
+    ownerOf(id) {
+        return this.owners.get(id) ?? null;
     }
 
     async start(id) {
@@ -46,8 +57,9 @@ class FakeManager extends EventEmitter {
         return { id, autoStart: enabled };
     }
 
-    createBotProfile(id, profile, autoStart) {
-        return { id, username: profile.username, autoStart };
+    createBotProfile(ownerId, slug, profile, autoStart) {
+        this.owners.set(BETA, ownerId);
+        return { id: BETA, slug, username: profile.username, autoStart };
     }
 
     async updateBotProfile(id, profile, autoStart) {
@@ -97,36 +109,44 @@ class FakeSavedMessages {
         this.messages = [];
     }
 
-    list() {
+    list(ownerId) {
+        assert.ok(ownerId);
         return this.messages;
     }
 
-    create(entry) {
+    has(ownerId, messageId) {
+        return this.messages.some(message => message.id === messageId);
+    }
+
+    create(ownerId, entry) {
         const saved = { id: 'saved-1', ...entry };
         this.messages.push(saved);
         return saved;
     }
 
-    update(messageId, entry) {
+    update(ownerId, messageId, entry) {
         const index = this.messages.findIndex(message => message.id === messageId);
         if (index < 0) throw new Error('Saved message was not found');
         this.messages[index] = { id: messageId, ...entry };
         return this.messages[index];
     }
 
-    delete(messageId) {
+    delete(ownerId, messageId) {
         this.messages = this.messages.filter(message => message.id !== messageId);
         return { id: messageId };
     }
 }
 
-const testIdentity = { userId: 'user-1', email: 'player@example.com', role: 'user', tokenHash: 'session-1' };
+const testIdentity = { userId: USER_ID, email: 'player@example.com', role: 'user', tokenHash: 'session-1' };
 
+const otherIdentity = { userId: OTHER_USER_ID, email: 'other@example.com', role: 'user', tokenHash: 'session-2' };
+
+// The x-test-user header picks the other user, so one server can hold sockets of two users.
 function fakeAuth({ identity = testIdentity, provider = 'google' } = {}) {
     const listeners = new Map();
     return {
         provider,
-        authenticate: async () => identity,
+        authenticate: async request => (request.headers['x-test-user'] === 'other' ? otherIdentity : identity),
         createRouter: () => (_request, _response, next) => next(),
         on: (event, listener) => listeners.set(event, listener),
         emit: (event, value) => listeners.get(event)?.(value)
@@ -192,45 +212,43 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
     assert.deepEqual(await firstMessage, { type: 'snapshot', bots: manager.getSnapshot() });
 
     const updatedSnapshot = nextSocketMessage(socket, 'snapshot');
-    manager.emit('snapshot', [{ id: 'alpha', username: 'Alpha Updated' }]);
-    assert.deepEqual(await updatedSnapshot, {
-        type: 'snapshot',
-        bots: [{ id: 'alpha', username: 'Alpha Updated' }]
-    });
+    manager.bots[0].username = 'Alpha Updated';
+    manager.emit('snapshot', manager.getSnapshot());
+    assert.equal((await updatedSnapshot).bots[0].username, 'Alpha Updated');
 
     const actionResult = new Promise((resolve, reject) => {
         socket.once('message', data => resolve(JSON.parse(data.toString())));
         socket.once('error', reject);
     });
-    socket.send(JSON.stringify({ type: 'bot:command', id: 'alpha', command: '/survival', requestId: 'hop-1' }));
+    socket.send(JSON.stringify({ type: 'bot:command', id: ALPHA, command: '/survival', requestId: 'hop-1' }));
     assert.deepEqual(await actionResult, {
         type: 'action:result',
         requestId: 'hop-1',
         ok: true,
-        result: { id: 'alpha', sent: '/survival' }
+        result: { id: ALPHA, sent: '/survival' }
     });
-    assert.deepEqual(manager.commands, [{ id: 'alpha', command: '/survival' }]);
+    assert.deepEqual(manager.commands, [{ id: ALPHA, command: '/survival' }]);
 
     const chatResult = new Promise((resolve, reject) => {
         socket.once('message', data => resolve(JSON.parse(data.toString())));
         socket.once('error', reject);
     });
-    socket.send(JSON.stringify({ type: 'bot:command', id: 'alpha', command: 'Hello server', requestId: 'chat-1' }));
+    socket.send(JSON.stringify({ type: 'bot:command', id: ALPHA, command: 'Hello server', requestId: 'chat-1' }));
     assert.deepEqual(await chatResult, {
         type: 'action:result',
         requestId: 'chat-1',
         ok: true,
-        result: { id: 'alpha', sent: 'Hello server' }
+        result: { id: ALPHA, sent: 'Hello server' }
     });
     assert.deepEqual(manager.commands, [
-        { id: 'alpha', command: '/survival' },
-        { id: 'alpha', command: 'Hello server' }
+        { id: ALPHA, command: '/survival' },
+        { id: ALPHA, command: 'Hello server' }
     ]);
 
     const autoStartResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:auto-start',
-        id: 'alpha',
+        id: ALPHA,
         enabled: false,
         requestId: 'auto-start-1'
     }));
@@ -238,51 +256,51 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
         type: 'action:result',
         requestId: 'auto-start-1',
         ok: true,
-        result: { id: 'alpha', autoStart: false }
+        result: { id: ALPHA, autoStart: false }
     });
 
     const authResetResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:auth-reset',
-        id: 'alpha',
+        id: ALPHA,
         requestId: 'auth-reset-1'
     }));
     assert.deepEqual(await authResetResult, {
         type: 'action:result',
         requestId: 'auth-reset-1',
         ok: true,
-        result: { id: 'alpha', status: 'stopped', authenticationReset: true }
+        result: { id: ALPHA, status: 'stopped', authenticationReset: true }
     });
 
     const authStartResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:auth-start',
-        id: 'alpha',
+        id: ALPHA,
         requestId: 'auth-start-1'
     }));
     assert.deepEqual(await authStartResult, {
         type: 'action:result',
         requestId: 'auth-start-1',
         ok: true,
-        result: { id: 'alpha', status: 'connecting', authenticationStarted: true }
+        result: { id: ALPHA, status: 'connecting', authenticationStarted: true }
     });
 
     const skinRefreshResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:skin-refresh',
-        id: 'alpha',
+        id: ALPHA,
         requestId: 'skin-refresh-1'
     }));
     assert.deepEqual(await skinRefreshResult, {
         type: 'action:result',
         requestId: 'skin-refresh-1',
         ok: true,
-        result: { id: 'alpha', skinFound: true }
+        result: { id: ALPHA, skinFound: true }
     });
 
     const authEvent = nextSocketMessage(socket, 'bot:authentication');
     manager.emit('bot-authentication', {
-        id: 'alpha',
+        id: ALPHA,
         authentication: {
             status: 'required',
             userCode: 'ABCD-EFGH',
@@ -293,7 +311,7 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
     const authenticationMessage = await authEvent;
     assert.deepEqual(authenticationMessage, {
         type: 'bot:authentication',
-        id: 'alpha',
+        id: ALPHA,
         authentication: {
             status: 'required',
             userCode: 'ABCD-EFGH',
@@ -305,7 +323,7 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
     const createProfileResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:profile-create',
-        id: 'beta',
+        slug: 'beta',
         profile: { username: 'Beta', host: 'server.test' },
         autoStart: true,
         requestId: 'profile-create-1'
@@ -314,13 +332,13 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
         type: 'action:result',
         requestId: 'profile-create-1',
         ok: true,
-        result: { id: 'beta', username: 'Beta', autoStart: true }
+        result: { id: BETA, slug: 'beta', username: 'Beta', autoStart: true }
     });
 
     const updateProfileResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:profile-update',
-        id: 'beta',
+        id: BETA,
         profile: { username: 'Beta Updated', host: 'new.server.test' },
         autoStart: false,
         requestId: 'profile-update-1'
@@ -329,26 +347,26 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
         type: 'action:result',
         requestId: 'profile-update-1',
         ok: true,
-        result: { id: 'beta', username: 'Beta Updated', autoStart: false, updated: true }
+        result: { id: BETA, username: 'Beta Updated', autoStart: false, updated: true }
     });
 
     const deleteProfileResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:profile-delete',
-        id: 'beta',
+        id: BETA,
         requestId: 'profile-delete-1'
     }));
     assert.deepEqual(await deleteProfileResult, {
         type: 'action:result',
         requestId: 'profile-delete-1',
         ok: true,
-        result: { id: 'beta', deleted: true }
+        result: { id: BETA, deleted: true }
     });
 
     const inventoryClickResult = nextSocketMessage(socket, 'action:result');
     socket.send(JSON.stringify({
         type: 'bot:inventory-click',
-        id: 'alpha',
+        id: ALPHA,
         slot: 10,
         mouseButton: 1,
         mode: 1,
@@ -358,14 +376,14 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
         type: 'action:result',
         requestId: 'inventory-click-1',
         ok: true,
-        result: { id: 'alpha', slot: 10, mouseButton: 1, mode: 1, clicked: null }
+        result: { id: ALPHA, slot: 10, mouseButton: 1, mode: 1, clicked: null }
     });
 
     const completionResult = new Promise((resolve, reject) => {
         socket.once('message', data => resolve(JSON.parse(data.toString())));
         socket.once('error', reject);
     });
-    socket.send(JSON.stringify({ type: 'bot:complete', id: 'alpha', command: '/lem', requestId: 'complete-1' }));
+    socket.send(JSON.stringify({ type: 'bot:complete', id: ALPHA, command: '/lem', requestId: 'complete-1' }));
     assert.deepEqual(await completionResult, {
         type: 'bot:completion', requestId: 'complete-1', suggestions: ['lemons']
     });
@@ -374,24 +392,24 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
         socket.once('message', data => resolve(JSON.parse(data.toString())));
         socket.once('error', reject);
     });
-    socket.send(JSON.stringify({ type: 'bot:inventory-move', id: 'alpha', sourceSlot: 36, destinationSlot: 37, requestId: 'move-1' }));
+    socket.send(JSON.stringify({ type: 'bot:inventory-move', id: ALPHA, sourceSlot: 36, destinationSlot: 37, requestId: 'move-1' }));
     assert.deepEqual(await inventoryResult, {
         type: 'action:result', requestId: 'move-1', ok: true,
-        result: { id: 'alpha', sourceSlot: 36, destinationSlot: 37, moved: 2 }
+        result: { id: ALPHA, sourceSlot: 36, destinationSlot: 37, moved: 2 }
     });
 
     const dropOneResult = new Promise((resolve, reject) => {
         socket.once('message', data => resolve(JSON.parse(data.toString())));
         socket.once('error', reject);
     });
-    socket.send(JSON.stringify({ type: 'bot:inventory-drop-one', id: 'alpha', slot: 37, requestId: 'drop-1' }));
+    socket.send(JSON.stringify({ type: 'bot:inventory-drop-one', id: ALPHA, slot: 37, requestId: 'drop-1' }));
     assert.equal((await dropOneResult).result.dropped, 1);
 
     const dropStackResult = new Promise((resolve, reject) => {
         socket.once('message', data => resolve(JSON.parse(data.toString())));
         socket.once('error', reject);
     });
-    socket.send(JSON.stringify({ type: 'bot:inventory-drop-stack', id: 'alpha', slot: 37, requestId: 'drop-stack' }));
+    socket.send(JSON.stringify({ type: 'bot:inventory-drop-stack', id: ALPHA, slot: 37, requestId: 'drop-stack' }));
     assert.equal((await dropStackResult).result.dropped, 4);
 
     const menuClickResult = new Promise((resolve, reject) => {
@@ -400,7 +418,7 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
     });
     socket.send(JSON.stringify({
         type: 'bot:window-click',
-        id: 'alpha',
+        id: ALPHA,
         windowId: 7,
         slot: 13,
         mouseButton: 1,
@@ -409,22 +427,22 @@ test('streams a snapshot and dispatches validated bot commands', async t => {
     }));
     assert.deepEqual(await menuClickResult, {
         type: 'action:result', requestId: 'menu-click', ok: true,
-        result: { id: 'alpha', windowId: 7, slot: 13, mouseButton: 1, mode: 1, clicked: 'Diamond' }
+        result: { id: ALPHA, windowId: 7, slot: 13, mouseButton: 1, mode: 1, clicked: 'Diamond' }
     });
 
     const menuCloseResult = new Promise((resolve, reject) => {
         socket.once('message', data => resolve(JSON.parse(data.toString())));
         socket.once('error', reject);
     });
-    socket.send(JSON.stringify({ type: 'bot:window-close', id: 'alpha', windowId: 7, requestId: 'menu-close' }));
+    socket.send(JSON.stringify({ type: 'bot:window-close', id: ALPHA, windowId: 7, requestId: 'menu-close' }));
     assert.deepEqual(await menuCloseResult, {
         type: 'action:result', requestId: 'menu-close', ok: true,
-        result: { id: 'alpha', windowId: 7, closed: true }
+        result: { id: ALPHA, windowId: 7, closed: true }
     });
     socket.close();
 });
 
-test('broadcasts direct messages to all clients and includes history in new snapshots', async t => {
+test('sends direct messages to all of the owner\'s clients and includes history in new snapshots', async t => {
     const { manager, url } = await openServer(t);
     manager.bots[0].directMessages = [];
     const first = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
@@ -434,10 +452,10 @@ test('broadcasts direct messages to all clients and includes history in new snap
     const entry = { at: '2026-01-01T00:00:00.000Z', player: 'Puddster', direction: 'incoming', text: 'TEST' };
     const messages = [nextSocketMessage(first, 'bot:direct-message'), nextSocketMessage(second, 'bot:direct-message')];
     manager.bots[0].directMessages.push(entry);
-    manager.emit('bot-direct-message', { id: 'alpha', entry });
+    manager.emit('bot-direct-message', { id: ALPHA, entry });
     assert.deepEqual(await Promise.all(messages), [
-        { type: 'bot:direct-message', id: 'alpha', entry },
-        { type: 'bot:direct-message', id: 'alpha', entry }
+        { type: 'bot:direct-message', id: ALPHA, entry },
+        { type: 'bot:direct-message', id: ALPHA, entry }
     ]);
     first.close();
     second.close();
@@ -447,7 +465,7 @@ test('broadcasts direct messages to all clients and includes history in new snap
     reconnected.close();
 });
 
-test('streams and updates the shared saved-message library', async t => {
+test('streams and updates the user\'s saved-message library', async t => {
     const savedMessages = new FakeSavedMessages();
     const { url } = await openServer(t, { savedMessages });
     const socket = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
@@ -495,8 +513,15 @@ test('streams and updates the shared saved-message library', async t => {
     socket.close();
 });
 
+async function ownedBotPool(t) {
+    const pool = await createTestPool(t);
+    await insertUser(pool, 'player@example.com', USER_ID);
+    await insertBot(pool, { id: ALPHA, ownerId: USER_ID, slug: 'alpha' });
+    return pool;
+}
+
 databaseTest('synchronizes pin boards and removes deleted message references', async t => {
-    const pinBoards = new PinBoards(await createTestPool(t));
+    const pinBoards = new PinBoards(await ownedBotPool(t));
     const savedMessages = new FakeSavedMessages();
     savedMessages.create({ title: 'Welcome', category: '', message: 'Hello' });
     const { url } = await openServer(t, { savedMessages, pinBoards });
@@ -509,38 +534,38 @@ databaseTest('synchronizes pin boards and removes deleted message references', a
     const pin = { type: 'message', ref: 'saved-1' };
     const updates = [nextSocketMessage(first, 'pin-board:update'), nextSocketMessage(second, 'pin-board:update')];
     const result = nextSocketMessage(first, 'action:result');
-    first.send(JSON.stringify({ type: 'pin-board:set', id: 'alpha', pin, enabled: true, requestId: 'pin' }));
+    first.send(JSON.stringify({ type: 'pin-board:set', id: ALPHA, pin, enabled: true, requestId: 'pin' }));
     assert.deepEqual(await Promise.all(updates), [
-        { type: 'pin-board:update', id: 'alpha', pins: [pin] },
-        { type: 'pin-board:update', id: 'alpha', pins: [pin] }
+        { type: 'pin-board:update', id: ALPHA, pins: [pin] },
+        { type: 'pin-board:update', id: ALPHA, pins: [pin] }
     ]);
     assert.equal((await result).ok, true);
     const removed = nextSocketMessage(second, 'pin-board:update');
     const deletion = nextSocketMessage(first, 'action:result');
     first.send(JSON.stringify({ type: 'saved-message:delete', messageId: 'saved-1', requestId: 'delete' }));
-    assert.deepEqual(await removed, { type: 'pin-board:update', id: 'alpha', pins: [] });
+    assert.deepEqual(await removed, { type: 'pin-board:update', id: ALPHA, pins: [] });
     assert.equal((await deletion).ok, true);
     const invalid = nextSocketMessage(first, 'action:result');
-    first.send(JSON.stringify({ type: 'pin-board:set', id: 'alpha', pin, enabled: true, requestId: 'missing' }));
+    first.send(JSON.stringify({ type: 'pin-board:set', id: ALPHA, pin, enabled: true, requestId: 'missing' }));
     assert.match((await invalid).error, /not found/);
     const statusPin = { type: 'status', ref: 'health' };
     const statusUpdate = nextSocketMessage(second, 'pin-board:update');
     const statusResult = nextSocketMessage(first, 'action:result');
-    first.send(JSON.stringify({ type: 'pin-board:set', id: 'alpha', pin: statusPin, enabled: true, requestId: 'status' }));
+    first.send(JSON.stringify({ type: 'pin-board:set', id: ALPHA, pin: statusPin, enabled: true, requestId: 'status' }));
     assert.deepEqual((await statusUpdate).pins, [statusPin]);
     assert.equal((await statusResult).ok, true);
     const reconnected = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
     assert.deepEqual(await nextSocketMessage(reconnected, 'pin-boards:snapshot'), {
-        type: 'pin-boards:snapshot', boards: { alpha: [statusPin] }
+        type: 'pin-boards:snapshot', boards: { [ALPHA]: [statusPin] }
     });
     const stale = nextSocketMessage(first, 'action:result');
-    first.send(JSON.stringify({ type: 'pin-board:move', id: 'alpha', source: statusPin,
+    first.send(JSON.stringify({ type: 'pin-board:move', id: ALPHA, source: statusPin,
         target: { type: 'status', ref: 'air' }, after: true, requestId: 'stale' }));
     assert.match((await stale).error, /changed/);
     const removedBot = nextSocketMessage(second, 'pin-board:update');
     const deletedBot = nextSocketMessage(first, 'action:result');
-    first.send(JSON.stringify({ type: 'bot:profile-delete', id: 'alpha', requestId: 'delete-bot' }));
-    assert.deepEqual(await removedBot, { type: 'pin-board:update', id: 'alpha', pins: [] });
+    first.send(JSON.stringify({ type: 'bot:profile-delete', id: ALPHA, requestId: 'delete-bot' }));
+    assert.deepEqual(await removedBot, { type: 'pin-board:update', id: ALPHA, pins: [] });
     assert.equal((await deletedBot).ok, true);
     reconnected.close();
     first.close();
@@ -548,7 +573,7 @@ databaseTest('synchronizes pin boards and removes deleted message references', a
 });
 
 databaseTest('shares notification settings and validates device actions', async t => {
-    const notificationSettings = new NotificationSettings(await createTestPool(t));
+    const notificationSettings = new NotificationSettings(await ownedBotPool(t));
     await notificationSettings.load();
     const sent = [];
     const pushNotifications = await new PushNotifications(notificationSettings, { send: async (...args) => { sent.push(args); } }).initialize();
@@ -561,8 +586,8 @@ databaseTest('shares notification settings and validates device actions', async 
     const settings = { ...defaultNotificationSettings, death: true };
     const update = nextSocketMessage(second, 'notification-settings:update');
     const result = nextSocketMessage(first, 'action:result');
-    first.send(JSON.stringify({ type: 'notifications:settings', id: 'alpha', settings, requestId: 'save' }));
-    assert.deepEqual(await update, { type: 'notification-settings:update', id: 'alpha', settings });
+    first.send(JSON.stringify({ type: 'notifications:settings', id: ALPHA, settings, requestId: 'save' }));
+    assert.deepEqual(await update, { type: 'notification-settings:update', id: ALPHA, settings });
     assert.equal((await result).ok, true);
     const invalid = nextSocketMessage(first, 'action:result');
     first.send(JSON.stringify({ type: 'notifications:settings', id: 'missing', settings, requestId: 'invalid' }));
@@ -580,7 +605,7 @@ databaseTest('shares notification settings and validates device actions', async 
     const removed = nextSocketMessage(first, 'action:result');
     first.send(JSON.stringify({ type: 'notifications:unsubscribe', endpoint: subscription.endpoint, requestId: 'remove' }));
     assert.equal((await removed).ok, true);
-    assert.equal((await notificationSettings.listSubscriptions()).length, 0);
+    assert.equal((await notificationSettings.listSubscriptions(USER_ID)).length, 0);
     first.close();
     second.close();
 });
@@ -667,4 +692,126 @@ test('serves locally generated item sprite maps', async t => {
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'image/svg+xml');
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), svg);
+});
+// A manager whose every method except ownerOf records the call, so a refused request is provably never handled.
+function spyManager() {
+    const calls = [];
+    const manager = new Proxy({}, {
+        get: (_target, name) => {
+            if (name === 'ownerOf') return id => (id === ALPHA ? USER_ID : null);
+            if (name === 'then') return undefined;
+            return (...args) => { calls.push([name, ...args]); return {}; };
+        }
+    });
+    return { manager, calls };
+}
+
+function spyStore(calls, label) {
+    return new Proxy({}, {
+        get: (_target, name) => (name === 'then' ? undefined : (...args) => { calls.push([`${label}.${String(name)}`, ...args]); return {}; })
+    });
+}
+
+function allActions() {
+    const { manager, calls } = spyManager();
+    const actions = createActionHandlers({
+        manager,
+        savedMessages: spyStore(calls, 'savedMessages'),
+        pinBoards: spyStore(calls, 'pinBoards'),
+        notificationSettings: spyStore(calls, 'notificationSettings'),
+        pushNotifications: spyStore(calls, 'pushNotifications'),
+        notificationMonitor: spyStore(calls, 'notificationMonitor'),
+        broadcastSavedMessages: (...args) => calls.push(['broadcastSavedMessages', ...args]),
+        broadcastPinBoard: (...args) => calls.push(['broadcastPinBoard', ...args]),
+        broadcastNotificationSettings: (...args) => calls.push(['broadcastNotificationSettings', ...args])
+    });
+    return { actions, manager, calls };
+}
+
+const ownerContext = { actorId: USER_ID, userId: USER_ID, role: 'user', impersonating: false, readOnly: false };
+const otherContext = { actorId: OTHER_USER_ID, userId: OTHER_USER_ID, role: 'user', impersonating: false, readOnly: false };
+
+test('every action declares a known scope and permission', () => {
+    const { actions } = allActions();
+    assert.ok(actions.size > 20);
+    for (const [type, action] of actions) {
+        assert.ok(SCOPES.includes(action.scope), `${type} declares a scope`);
+        assert.ok(PERMISSIONS[action.permission], `${type} declares a permission`);
+        assert.equal(typeof action.handler, 'function', `${type} has a handler`);
+    }
+});
+
+test('every bot action refuses a bot of another user, an unknown bot and a malformed id without running', async () => {
+    const { actions, manager, calls } = allActions();
+    const botActions = [...actions].filter(([, action]) => action.scope === 'bot').map(([type]) => type);
+    assert.ok(botActions.includes('bot:command') && botActions.includes('pin-board:set') && botActions.includes('notifications:settings'));
+    for (const type of botActions) {
+        for (const [context, id] of [[otherContext, ALPHA], [ownerContext, BETA], [ownerContext, 'alpha'], [ownerContext, undefined], [ownerContext, { id: ALPHA }]]) {
+            await assert.rejects(
+                dispatchAction(actions, manager, context, { type, id, command: '/x', enabled: true, pin: { type: 'status', ref: 'health' } }),
+                error => error.message === BOT_NOT_FOUND,
+                `${type} with ${JSON.stringify(id)} as ${context.userId}`
+            );
+        }
+    }
+    assert.deepEqual(calls, [], 'no handler ran');
+    await dispatchAction(actions, manager, ownerContext, { type: 'bot:command', id: ALPHA, command: '/x' });
+    assert.deepEqual(calls, [['sendCommand', ALPHA, '/x']]);
+});
+
+test('user actions act on the caller and the dispatcher refuses undeclared, unpermitted and read-only requests', async () => {
+    const { actions, manager, calls } = allActions();
+    await dispatchAction(actions, manager, otherContext, { type: 'saved-message:create', entry: {} });
+    await dispatchAction(actions, manager, otherContext, { type: 'bot:profile-create', slug: 'mine', profile: {}, autoStart: true });
+    assert.deepEqual(calls.map(call => call.slice(0, 2)), [
+        ['savedMessages.create', OTHER_USER_ID],
+        ['broadcastSavedMessages', OTHER_USER_ID],
+        ['createBotProfile', OTHER_USER_ID]
+    ]);
+    calls.length = 0;
+
+    const undeclared = new Map([['legacy:action', async () => calls.push('ran')]]);
+    await assert.rejects(dispatchAction(undeclared, manager, ownerContext, { type: 'legacy:action' }), /Unsupported action/);
+    await assert.rejects(dispatchAction(actions, manager, ownerContext, { type: 'nope' }), /Unsupported action/);
+    await assert.rejects(dispatchAction(actions, manager, { ...ownerContext, role: 'guest' }, { type: 'bot:command', id: ALPHA }), /permission/);
+    await assert.rejects(dispatchAction(actions, manager, { ...ownerContext, userId: null }, { type: 'saved-message:create' }), /permission/);
+    for (const type of actions.keys()) {
+        await assert.rejects(dispatchAction(actions, manager, { ...ownerContext, readOnly: true }, { type, id: ALPHA }), /read-only/, type);
+    }
+    assert.deepEqual(calls, []);
+});
+
+test('sends bot events, snapshots and API results only to the bot owner', async t => {
+    const { manager, url, origin } = await openServer(t);
+    const connect = async other => {
+        const socket = new WebSocket(url, { headers: { origin: 'http://localhost:5173', ...(other ? { 'x-test-user': 'other' } : {}) } });
+        const snapshot = await nextSocketMessage(socket, 'snapshot');
+        return { socket, snapshot, received: [] };
+    };
+    const owner = await connect(false);
+    const other = await connect(true);
+    assert.deepEqual(owner.snapshot.bots.map(bot => bot.id), [ALPHA]);
+    assert.deepEqual(other.snapshot.bots, []);
+    other.socket.on('message', data => other.received.push(JSON.parse(data.toString()).type));
+
+    const ownerEvents = Promise.all(['bot:state', 'bot:log', 'bot:direct-message', 'bot:authentication', 'snapshot']
+        .map(type => nextSocketMessage(owner.socket, type)));
+    manager.emit('bot-state', manager.bots[0]);
+    manager.emit('bot-log', { id: ALPHA, entry: { text: 'secret coordinates' } });
+    manager.emit('bot-direct-message', { id: ALPHA, entry: { text: 'private' } });
+    manager.emit('bot-authentication', { id: ALPHA, authentication: { status: 'required', userCode: 'CODE' } });
+    manager.emit('snapshot', manager.getSnapshot());
+    await ownerEvents;
+
+    const refused = nextSocketMessage(other.socket, 'action:result');
+    other.socket.send(JSON.stringify({ type: 'bot:command', id: ALPHA, command: '/pay other 1000', requestId: 'steal' }));
+    assert.deepEqual(await refused, { type: 'action:result', requestId: 'steal', ok: false, error: BOT_NOT_FOUND });
+    assert.deepEqual(manager.commands, []);
+    assert.deepEqual(other.received, ['snapshot', 'action:result'], 'the other user saw only their own empty snapshot');
+
+    const asOther = await fetch(`${origin}/api/bots`, { headers: { 'x-test-user': 'other' } });
+    assert.deepEqual(await asOther.json(), { bots: [] });
+    assert.deepEqual((await (await fetch(`${origin}/api/bots`)).json()).bots.map(bot => bot.id), [ALPHA]);
+    owner.socket.close();
+    other.socket.close();
 });

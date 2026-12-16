@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { mkdir } from 'node:fs/promises';
+import { access, mkdir, rename } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import mineflayer from 'mineflayer';
 import { loadBotConfigs } from './config-loader.js';
 import { inventorySnapshot, openWindowSnapshot } from './item-snapshot.js';
@@ -70,14 +71,51 @@ export class BotManager extends EventEmitter {
         } else {
             configs = await loadBotConfigs(this.configDir, this.authDir);
         }
+        for (const config of configs) await this.moveLegacyAuthDir(config);
         this.records = new Map(configs.map(config => [config.id, this.createRecord(config)]));
         await Promise.all([...this.records.values()].map(record => this.scheduleSkinLookup(record)));
         this.publishSnapshot();
         return this.getSnapshot();
     }
 
-    getSnapshot() {
-        return [...this.records.values()].map(record => ({
+    // Token folders of bots from before ownership were named after the slug; move each once to its UUID.
+    async moveLegacyAuthDir(config) {
+        if (!config.legacyAuthDir || config.legacyAuthDir === config.id) return;
+        const from = resolve(this.authDir, config.legacyAuthDir);
+        const to = resolve(this.authDir, config.id);
+        if (dirname(from) !== resolve(this.authDir) || dirname(to) !== resolve(this.authDir)) {
+            throw new Error('Invalid authentication profile path');
+        }
+        const exists = path => access(path).then(() => true, () => false);
+        if (await exists(from) && !await exists(to)) await rename(from, to);
+        await this.botSettings?.clearLegacyAuthDir?.(config.id);
+    }
+
+    ownerOf(id) {
+        return this.records.get(id)?.ownerId ?? null;
+    }
+
+    assignOwner(ids, ownerId) {
+        let changed = false;
+        for (const id of ids) {
+            const record = this.records.get(id);
+            if (record && record.ownerId !== ownerId) {
+                record.ownerId = ownerId;
+                changed = true;
+            }
+        }
+        if (changed) this.publishSnapshot();
+    }
+
+    getBot(id) {
+        const record = this.records.get(id);
+        return record ? this.publicState(record) : null;
+    }
+
+    // With an owner, only that owner's bots; without, every bot (server-side use only).
+    getSnapshot(ownerId) {
+        const records = [...this.records.values()].filter(record => ownerId === undefined || record.ownerId === ownerId);
+        return records.map(record => ({
             ...this.publicState(record),
             logs: [...record.logs],
             directMessages: [...record.directMessages]
@@ -94,6 +132,7 @@ export class BotManager extends EventEmitter {
         const onlinePlayers = bot ? onlinePlayersSnapshot(bot) : [];
         return {
             id: record.id,
+            slug: record.config.slug ?? record.id,
             username: record.config.username,
             host: record.config.host,
             port: record.config.port,
@@ -177,6 +216,7 @@ export class BotManager extends EventEmitter {
     createRecord(config) {
         return {
             id: config.id,
+            ownerId: config.ownerId ?? null,
             config,
             autoStart: config.autoStart ?? true,
             status: 'stopped',

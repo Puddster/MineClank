@@ -1,107 +1,162 @@
+// Every WebSocket action declares a scope and a permission, and the dispatcher checks both before any
+// handler runs. An action that declares neither is refused, so a new action cannot skip the checks.
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// mutates: refused for read-only sessions (admin impersonation).
+export const PERMISSIONS = Object.freeze({
+    'bot.control': { mutates: true },
+    'bot.manage': { mutates: true },
+    'messages.manage': { mutates: true },
+    'devices.manage': { mutates: true }
+});
+
+export const ROLE_PERMISSIONS = Object.freeze({
+    user: new Set(Object.keys(PERMISSIONS)),
+    admin: new Set(Object.keys(PERMISSIONS))
+});
+
+// bot: request.id must name a bot in the caller's scope. user: acts only on the caller's own data.
+export const SCOPES = Object.freeze(['bot', 'user']);
+
+export const BOT_NOT_FOUND = 'Bot was not found';
+
+export class ActionError extends Error {}
+
 export function createActionHandlers({ manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings }) {
     const requireSavedMessages = () => {
         if (!savedMessages) throw new Error('Saved messages are unavailable');
         return savedMessages;
     };
-    const requirePinBoard = id => {
+    const requirePinBoards = () => {
         if (!pinBoards) throw new Error('Pin boards are unavailable');
-        if (!manager.getSnapshot().some(bot => bot.id === id)) throw new Error('Bot was not found');
         return pinBoards;
     };
     const requireNotifications = () => {
         if (!notificationSettings || !pushNotifications) throw new Error('Notifications are unavailable');
         return notificationSettings;
     };
+    const bot = (permission, handler) => ({ scope: 'bot', permission, handler });
+    const user = (permission, handler) => ({ scope: 'user', permission, handler });
 
     return new Map([
-        ['bot:start', request => manager.start(request.id)],
-        ['bot:stop', request => manager.stop(request.id)],
-        ['bot:auto-start', request => manager.setAutoStart(request.id, request.enabled)],
-        ['bot:auth-reset', request => manager.resetMicrosoftAuthentication(request.id)],
-        ['bot:auth-start', request => manager.startMicrosoftAuthentication(request.id)],
-        ['bot:skin-refresh', request => manager.refreshMinecraftSkin(request.id)],
-        ['bot:profile-create', request => manager.createBotProfile(request.id, request.profile, request.autoStart)],
-        ['bot:profile-update', request => manager.updateBotProfile(request.id, request.profile, request.autoStart)],
-        ['bot:profile-delete', async request => {
+        ['bot:start', bot('bot.control', request => manager.start(request.id))],
+        ['bot:stop', bot('bot.control', request => manager.stop(request.id))],
+        ['bot:auto-start', bot('bot.manage', request => manager.setAutoStart(request.id, request.enabled))],
+        ['bot:auth-reset', bot('bot.control', request => manager.resetMicrosoftAuthentication(request.id))],
+        ['bot:auth-start', bot('bot.control', request => manager.startMicrosoftAuthentication(request.id))],
+        ['bot:skin-refresh', bot('bot.control', request => manager.refreshMinecraftSkin(request.id))],
+        ['bot:profile-create', user('bot.manage', (request, context) => manager.createBotProfile(
+            context.userId, request.slug, request.profile, request.autoStart
+        ))],
+        ['bot:profile-update', bot('bot.manage', request => manager.updateBotProfile(request.id, request.profile, request.autoStart))],
+        ['bot:profile-delete', bot('bot.manage', async (request, context) => {
             const result = await manager.deleteBotProfile(request.id);
+            // The database removes pins and settings with the bot; this clears caches and open boards.
+            // The owner is passed in because the bot no longer has one once it is deleted.
             if (pinBoards) {
                 await pinBoards.deleteBot(request.id);
-                await broadcastPinBoard(request.id);
+                await broadcastPinBoard(request.id, context.userId);
             }
             await notificationSettings?.deleteBot(request.id);
             notificationMonitor?.deleteBot(request.id);
             return result;
-        }],
-        ['notifications:settings', async request => {
-            const store = requireNotifications();
-            if (!manager.getSnapshot().some(bot => bot.id === request.id)) throw new Error('Bot was not found');
-            const settings = await store.set(request.id, request.settings);
+        })],
+        ['notifications:settings', bot('bot.manage', async request => {
+            const settings = await requireNotifications().set(request.id, request.settings);
             notificationMonitor?.reset(request.id);
             broadcastNotificationSettings(request.id);
             return { id: request.id, settings };
-        }],
-        ['notifications:subscribe', async request => {
+        })],
+        ['notifications:subscribe', user('devices.manage', async (request, context) => {
             requireNotifications();
-            await pushNotifications.subscribe(request.subscription);
+            await pushNotifications.subscribe(context.userId, request.subscription);
             return {};
-        }],
-        ['notifications:unsubscribe', async request => {
+        })],
+        ['notifications:unsubscribe', user('devices.manage', async (request, context) => {
             requireNotifications();
-            await pushNotifications.unsubscribe(request.endpoint);
+            await pushNotifications.unsubscribe(context.userId, request.endpoint);
             return {};
-        }],
-        ['notifications:test', async request => {
+        })],
+        ['notifications:test', user('devices.manage', async (request, context) => {
             requireNotifications();
-            await pushNotifications.test(request.endpoint);
+            await pushNotifications.test(context.userId, request.endpoint);
             return {};
-        }],
-        ['pin-board:set', async request => {
-            const board = requirePinBoard(request.id);
+        })],
+        ['pin-board:set', bot('bot.manage', async (request, context) => {
+            const board = requirePinBoards();
             if (request.enabled && request.pin?.type === 'message' &&
-                !(await requireSavedMessages().list()).some(message => message.id === request.pin.ref)) {
+                !(await requireSavedMessages().has(context.userId, request.pin.ref))) {
                 throw new Error('Saved message was not found');
             }
             const pins = await board.set(request.id, request.pin, request.enabled);
             await broadcastPinBoard(request.id);
             return { id: request.id, pins };
-        }],
-        ['pin-board:move', async request => {
-            const pins = await requirePinBoard(request.id).move(request.id, request.source, request.target, request.after);
+        })],
+        ['pin-board:move', bot('bot.manage', async request => {
+            const pins = await requirePinBoards().move(request.id, request.source, request.target, request.after);
             await broadcastPinBoard(request.id);
             return { id: request.id, pins };
-        }],
-        ['bot:command', request => manager.sendCommand(request.id, request.command)],
-        ['bot:complete', async request => ({
+        })],
+        ['bot:command', bot('bot.control', request => manager.sendCommand(request.id, request.command))],
+        ['bot:complete', bot('bot.control', async request => ({
             type: 'bot:completion',
             suggestions: await manager.completeCommand(request.id, request.command)
-        })],
-        ['bot:inventory-move', request => manager.moveInventoryItem(request.id, request.sourceSlot, request.destinationSlot)],
-        ['bot:inventory-click', request => manager.clickInventorySlot(
+        }))],
+        ['bot:inventory-move', bot('bot.control', request => manager.moveInventoryItem(request.id, request.sourceSlot, request.destinationSlot))],
+        ['bot:inventory-click', bot('bot.control', request => manager.clickInventorySlot(
             request.id, request.slot, request.mouseButton, request.mode
-        )],
-        ['bot:inventory-drop-one', request => manager.dropInventoryItem(request.id, request.slot)],
-        ['bot:inventory-drop-stack', request => manager.dropInventoryStack(request.id, request.slot)],
-        ['bot:window-click', request => manager.clickOpenWindowSlot(
+        ))],
+        ['bot:inventory-drop-one', bot('bot.control', request => manager.dropInventoryItem(request.id, request.slot))],
+        ['bot:inventory-drop-stack', bot('bot.control', request => manager.dropInventoryStack(request.id, request.slot))],
+        ['bot:window-click', bot('bot.control', request => manager.clickOpenWindowSlot(
             request.id, request.windowId, request.slot, request.mouseButton, request.mode
-        )],
-        ['bot:window-close', request => manager.closeOpenWindow(request.id, request.windowId)],
-        ['saved-message:create', async request => {
-            const result = await requireSavedMessages().create(request.entry);
-            await broadcastSavedMessages();
+        ))],
+        ['bot:window-close', bot('bot.control', request => manager.closeOpenWindow(request.id, request.windowId))],
+        ['saved-message:create', user('messages.manage', async (request, context) => {
+            const result = await requireSavedMessages().create(context.userId, request.entry);
+            await broadcastSavedMessages(context.userId);
             return result;
-        }],
-        ['saved-message:update', async request => {
-            const result = await requireSavedMessages().update(request.messageId, request.entry);
-            await broadcastSavedMessages();
+        })],
+        ['saved-message:update', user('messages.manage', async (request, context) => {
+            const result = await requireSavedMessages().update(context.userId, request.messageId, request.entry);
+            await broadcastSavedMessages(context.userId);
             return result;
-        }],
-        ['saved-message:delete', async request => {
-            const result = await requireSavedMessages().delete(request.messageId);
+        })],
+        ['saved-message:delete', user('messages.manage', async (request, context) => {
+            const result = await requireSavedMessages().delete(context.userId, request.messageId);
             if (pinBoards) {
                 for (const id of await pinBoards.deleteMessage(request.messageId)) await broadcastPinBoard(id);
             }
-            await broadcastSavedMessages();
+            await broadcastSavedMessages(context.userId);
             return result;
-        }]
+        })]
     ]);
+}
+
+export async function dispatchAction(actions, manager, context, request) {
+    const action = actions.get(request.type);
+    if (!action || !SCOPES.includes(action.scope) || !PERMISSIONS[action.permission] || typeof action.handler !== 'function') {
+        throw new ActionError('Unsupported action');
+    }
+    if (!context?.userId || !ROLE_PERMISSIONS[context.role]?.has(action.permission)) {
+        throw new ActionError('You do not have permission to do that');
+    }
+    if (context.readOnly && PERMISSIONS[action.permission].mutates) {
+        throw new ActionError('This session is read-only');
+    }
+    // A bot that is not the caller's and a bot that does not exist give the same answer.
+    if (action.scope === 'bot' && (typeof request.id !== 'string' || !uuidPattern.test(request.id) ||
+        manager.ownerOf(request.id) !== context.userId)) {
+        throw new ActionError(BOT_NOT_FOUND);
+    }
+    return action.handler(request, context);
+}
+
+export function createActionDispatcher(dependencies) {
+    const actions = createActionHandlers(dependencies);
+    return {
+        actions,
+        dispatch: (context, request) => dispatchAction(actions, dependencies.manager, context, request)
+    };
 }

@@ -13,6 +13,7 @@ services:
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       ADMIN_EMAILS: ${ADMIN_EMAILS:?Set ADMIN_EMAILS in .env}
       ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
+      MAX_BOTS_PER_USER: ${MAX_BOTS_PER_USER:-10}
       PROXY_USER_HEADER: ${PROXY_USER_HEADER:-x-auth-request-user}
       PROXY_EMAIL_HEADER: ${PROXY_EMAIL_HEADER:-x-auth-request-email}
       PUSH_VAPID_SUBJECT: ${PUSH_VAPID_SUBJECT:-mailto:admin@localhost}

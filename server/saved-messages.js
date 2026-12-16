@@ -52,48 +52,57 @@ function rowToMessage(row) {
     };
 }
 
+function requireOwner(ownerId) {
+    if (typeof ownerId !== 'string' || !ownerId) throw new Error('A saved message owner is required');
+    return ownerId;
+}
+
+// Every method is scoped to one owner: another user's message reads as not found.
 export class SavedMessages {
     constructor(pool) {
         this.pool = requirePool(pool, 'saved messages');
     }
 
-    async list() {
+    async list(ownerId) {
         const { rows } = await this.pool.query(
-            `SELECT ${selectColumns} FROM saved_messages ORDER BY lower(category), lower(title), id`
+            `SELECT ${selectColumns} FROM saved_messages WHERE owner_id = $1 ORDER BY lower(category), lower(title), id`,
+            [requireOwner(ownerId)]
         );
         return rows.map(rowToMessage);
     }
 
-    async has(id) {
-        const { rowCount } = await this.pool.query('SELECT 1 FROM saved_messages WHERE id = $1', [id]);
+    async has(ownerId, id) {
+        const { rowCount } = await this.pool.query('SELECT 1 FROM saved_messages WHERE owner_id = $1 AND id = $2', [requireOwner(ownerId), id]);
         return rowCount > 0;
     }
 
-    async create(input) {
+    async create(ownerId, input) {
+        requireOwner(ownerId);
         const values = validateSavedMessage(input);
         const now = new Date();
         const { rows } = await this.pool.query(
-            `INSERT INTO saved_messages (id, title, category, message, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $5) RETURNING ${selectColumns}`,
-            [randomUUID(), values.title, values.category, values.message, now]
+            `INSERT INTO saved_messages (id, owner_id, title, category, message, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING ${selectColumns}`,
+            [randomUUID(), ownerId, values.title, values.category, values.message, now]
         );
         return rowToMessage(rows[0]);
     }
 
-    async update(id, input) {
+    async update(ownerId, id, input) {
+        requireOwner(ownerId);
         const validId = validateId(id);
         const values = validateSavedMessage(input);
         const { rows } = await this.pool.query(
             `UPDATE saved_messages SET title = $1, category = $2, message = $3, updated_at = $4
-             WHERE id = $5 RETURNING ${selectColumns}`,
-            [values.title, values.category, values.message, new Date(), validId]
+             WHERE id = $5 AND owner_id = $6 RETURNING ${selectColumns}`,
+            [values.title, values.category, values.message, new Date(), validId, ownerId]
         );
         if (!rows.length) throw new Error('Saved message was not found');
         return rowToMessage(rows[0]);
     }
 
-    async delete(id) {
-        const result = await this.pool.query('DELETE FROM saved_messages WHERE id = $1', [validateId(id)]);
+    async delete(ownerId, id) {
+        const result = await this.pool.query('DELETE FROM saved_messages WHERE id = $1 AND owner_id = $2', [validateId(id), requireOwner(ownerId)]);
         if (!result.rowCount) throw new Error('Saved message was not found');
         return { id };
     }

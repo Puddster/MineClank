@@ -31,24 +31,23 @@ export const botManagerProfileMethods = {
         return { id, autoStart: enabled };
     },
 
-    async createBotProfile(id, profile, autoStart) {
+    async createBotProfile(ownerId, slug, profile, autoStart) {
         if (!this.botSettings) throw new Error('Bot profile storage is unavailable');
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        parseConfig(id, JSON.stringify(profile), this.authDir);
-        if (this.records.has(id)) throw new Error(`Bot already exists: ${id}`);
-        const savedConfig = await this.botSettings.createProfile(id, profile, autoStart, this.authDir);
+        parseConfig(slug, JSON.stringify(profile), this.authDir);
+        const savedConfig = await this.botSettings.createProfile(ownerId, slug, profile, autoStart, this.authDir);
         const record = this.createRecord(savedConfig);
-        this.records.set(id, record);
+        this.records.set(record.id, record);
         await this.scheduleSkinLookup(record);
         this.publishSnapshot();
-        return { id, autoStart };
+        return { id: record.id, slug: savedConfig.slug, autoStart };
     },
 
     async updateBotProfile(id, profile, autoStart) {
         const record = this.requireRecord(id);
         if (!this.botSettings) throw new Error('Bot profile storage is unavailable');
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        parseConfig(id, JSON.stringify(profile), this.authDir);
+        parseConfig(record.config.slug ?? id, JSON.stringify(profile), this.authDir);
         if (record.status !== 'stopped') await this.stop(id);
         const previousUsername = record.config.username;
         record.config = await this.botSettings.updateProfile(id, profile, autoStart, this.authDir);

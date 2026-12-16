@@ -46,8 +46,14 @@ export class PinBoards {
         return listWith(this.pool, validateBotId(id));
     }
 
-    async listAll() {
-        const { rows } = await this.pool.query('SELECT bot_id AS "botId", type, ref FROM pin_board_items ORDER BY bot_id, position');
+    // All boards, or only those of one owner's bots.
+    async listAll(ownerId = null) {
+        const { rows } = ownerId === null
+            ? await this.pool.query('SELECT bot_id AS "botId", type, ref FROM pin_board_items ORDER BY bot_id, position')
+            : await this.pool.query(`
+                SELECT p.bot_id AS "botId", p.type, p.ref FROM pin_board_items p JOIN bots b ON b.id = p.bot_id
+                WHERE b.owner_id = $1 ORDER BY p.bot_id, p.position
+            `, [ownerId]);
         const boards = new Map();
         for (const { botId, type, ref } of rows) {
             if (!boards.has(botId)) boards.set(botId, []);
@@ -103,6 +109,14 @@ export class PinBoards {
 
     async deleteBot(id) {
         await this.pool.query('DELETE FROM pin_board_items WHERE bot_id = $1', [validateBotId(id)]);
+    }
+
+    // Gaps left in positions are harmless: order is kept and the next edit renumbers the board.
+    async deleteOrphanMessagePins() {
+        await this.pool.query(`
+            DELETE FROM pin_board_items p
+            WHERE p.type = 'message' AND NOT EXISTS (SELECT 1 FROM saved_messages m WHERE m.id = p.ref)
+        `);
     }
 
     async deleteMessage(id) {

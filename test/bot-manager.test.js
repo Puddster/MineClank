@@ -9,7 +9,7 @@ import windowLoader from 'prismarine-windows';
 import minecraftData from 'minecraft-data';
 import { BotManager } from '../server/bot-manager.js';
 import { BotSettings } from '../server/bot-settings.js';
-import { createTestPool, databaseTest } from './helpers/postgres.js';
+import { createTestPool, databaseTest, insertUser } from './helpers/postgres.js';
 import { getItemCategory } from '../server/item-category.js';
 import { parseIncomingDirectMessage, parseOutgoingDirectMessage } from '../server/bot-manager-event-methods.js';
 
@@ -551,24 +551,33 @@ test('auto-start preferences filter startup while allowing manual starts', async
 });
 
 databaseTest('creates, updates, and deletes database-backed bot profiles safely', async t => {
-    const botSettings = new BotSettings(await createTestPool(t));
+    const pool = await createTestPool(t);
+    const owner = await insertUser(pool);
+    const botSettings = new BotSettings(pool);
     const { manager, bots } = await setupManager(t, { botSettings });
+    const bySlug = slug => manager.getSnapshot().find(bot => bot.slug === slug);
 
-    assert.deepEqual(await manager.createBotProfile('gamma', {
+    const created = await manager.createBotProfile(owner, 'gamma', {
         username: 'Gamma',
         host: 'server.test',
         auth: 'offline',
         onJoin: []
-    }, false), { id: 'gamma', autoStart: false });
-    assert.equal(manager.getSnapshot().find(bot => bot.id === 'gamma').profile.auth, 'offline');
-    assert.deepEqual(manager.getSnapshot().find(bot => bot.id === 'gamma').profile.quickCommands, ['/bal', '/spawn']);
-    assert.deepEqual(manager.getSnapshot().find(bot => bot.id === 'alpha').profile.quickCommands, []);
+    }, false);
+    assert.match(created.id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(created, { id: created.id, slug: 'gamma', autoStart: false });
+    const gamma = created.id;
+    assert.equal(manager.ownerOf(gamma), owner);
+    assert.deepEqual(manager.getSnapshot(owner).map(bot => bot.slug), ['gamma'], 'a user sees only their own bots');
+    assert.equal(bySlug('gamma').profile.auth, 'offline');
+    assert.deepEqual(bySlug('gamma').profile.quickCommands, ['/bal', '/spawn']);
+    assert.deepEqual(bySlug('alpha').profile.quickCommands, []);
+    assert.equal(manager.ownerOf(bySlug('alpha').id), null, 'imported bots start unowned');
 
-    const starting = manager.start('gamma');
+    const starting = manager.start(gamma);
     await tick();
     bots[0].emit('spawn');
     assert.equal((await starting).status, 'online');
-    assert.deepEqual(await manager.updateBotProfile('gamma', {
+    assert.deepEqual(await manager.updateBotProfile(gamma, {
         username: 'GammaUpdated',
         host: 'new.server.test',
         port: 25566,
@@ -576,21 +585,44 @@ databaseTest('creates, updates, and deletes database-backed bot profiles safely'
         physicsEnabled: false,
         onJoin: ['/lobby'],
         quickCommands: ['/home']
-    }, true), { id: 'gamma', autoStart: true });
-    const updated = manager.getSnapshot().find(bot => bot.id === 'gamma');
+    }, true), { id: gamma, autoStart: true });
+    const updated = manager.getBot(gamma);
     assert.equal(updated.status, 'stopped');
+    assert.equal(updated.slug, 'gamma');
     assert.equal(updated.username, 'GammaUpdated');
     assert.equal(updated.host, 'new.server.test');
     assert.equal(updated.autoStart, true);
     assert.deepEqual(updated.profile.quickCommands, ['/home']);
 
-    const restart = manager.start('gamma');
+    const restart = manager.start(gamma);
     await tick();
     bots[1].emit('spawn');
     assert.equal((await restart).status, 'online');
-    assert.deepEqual(await manager.deleteBotProfile('gamma'), { id: 'gamma', deleted: true });
-    assert.equal(manager.getSnapshot().some(bot => bot.id === 'gamma'), false);
-    assert.throws(() => manager.start('gamma'), /Unknown bot/);
+    assert.deepEqual(await manager.deleteBotProfile(gamma), { id: gamma, deleted: true });
+    assert.equal(manager.getBot(gamma), null);
+    assert.throws(() => manager.start(gamma), /Unknown bot/);
+
+    const alpha = bySlug('alpha').id;
+    manager.assignOwner([alpha], owner);
+    assert.equal(manager.ownerOf(alpha), owner);
+});
+
+databaseTest('moves a legacy token folder to the bot UUID once', async t => {
+    const pool = await createTestPool(t);
+    const root = await mkdtemp(join(os.tmpdir(), 'mf-fe-auth-move-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const authDir = join(root, 'auth');
+    await mkdir(join(authDir, 'alpha'), { recursive: true });
+    await writeFile(join(authDir, 'alpha', 'token.json'), '{}');
+    const botSettings = new BotSettings(pool);
+    await botSettings.importLegacyProfiles([{ id: 'alpha', username: 'Alpha', host: 'server.test', port: 25565, auth: 'microsoft', physicsEnabled: true, onJoin: [] }]);
+    const manager = new BotManager({ configDir: join(root, 'configs'), authDir, botSettings, logger: { warn() {} }, fetchImpl: async () => ({ status: 404, ok: false }) });
+    t.after(() => manager.stopAll?.());
+    await manager.initialize();
+    const [bot] = manager.getSnapshot();
+    await access(join(authDir, bot.id, 'token.json'));
+    await assert.rejects(access(join(authDir, 'alpha')));
+    assert.equal((await botSettings.listProfiles(authDir))[0].legacyAuthDir, null);
 });
 
 test('continues the startup queue after a bot fails before spawn', async t => {

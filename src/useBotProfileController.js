@@ -10,7 +10,7 @@ export function useBotProfileController({ selectedBot, sendAction, setNotice }) 
   function openNewBotProfile() {
     setBotProfileError('')
     setBotProfileDraft({
-      mode: 'create', id: '', username: '', host: '', port: '25565',
+      mode: 'create', id: null, slug: '', username: '', host: '', port: '25565',
       auth: 'microsoft', version: '', physicsEnabled: true, onJoinText: '',
       quickCommandsText: DEFAULT_QUICK_COMMANDS.join('\n'), autoStart: true
     })
@@ -22,6 +22,7 @@ export function useBotProfileController({ selectedBot, sendAction, setNotice }) 
     setBotProfileDraft({
       mode: 'edit',
       id: selectedBot.id,
+      slug: selectedBot.slug,
       ...selectedBot.profile,
       port: String(selectedBot.profile.port),
       version: selectedBot.profile.version || '',
@@ -34,9 +35,9 @@ export function useBotProfileController({ selectedBot, sendAction, setNotice }) 
   function saveBotProfile(event) {
     event.preventDefault()
     if (!botProfileDraft) return
-    const { mode, id, autoStart, onJoinText, quickCommandsText, version, ...fields } = botProfileDraft
+    const { mode, id, slug, autoStart, onJoinText, quickCommandsText, version, ...fields } = botProfileDraft
     sendAction(mode === 'edit' ? 'bot:profile-update' : 'bot:profile-create', {
-      id,
+      ...(mode === 'edit' ? { id } : { slug }),
       profile: {
         ...fields,
         port: Number(fields.port),

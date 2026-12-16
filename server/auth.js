@@ -103,7 +103,7 @@ function publicUser(identity) {
     };
 }
 
-export function createAuth({ config, users, sessions, pool, oidc = null, logger = console }) {
+export function createAuth({ config, users, sessions, pool, oidc = null, logger = console, onSignIn = () => {} }) {
     const events = new EventEmitter();
     const secure = config.provider === 'google' && config.publicUrl.startsWith('https:');
     const sessionCookie = secure ? '__Host-mineclank_session' : 'mineclank_session';
@@ -124,6 +124,7 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
         if (cached && cached.expiresAt > Date.now()) return cached.identity;
         try {
             const user = await users.signIn({ provider: 'proxy', subject, email, emailVerified: true });
+            onSignIn(user);
             const identity = { userId: user.id, email: user.email, displayName: user.displayName, avatarUrl: user.avatarUrl, role: user.role, tokenHash: null };
             proxyCache.set(key, { identity, expiresAt: Date.now() + proxyCacheMs });
             return identity;
@@ -193,6 +194,7 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
                 const attempt = rows[0];
                 const claims = await oidc.exchange(new URL(request.originalUrl, config.publicUrl), { state, ...attempt });
                 const user = await users.signIn({ provider: 'google', ...claims });
+                onSignIn(user);
                 const previous = parseCookies(request.headers.cookie)[sessionCookie];
                 if (previous) {
                     const revoked = await sessions.revoke(previous);

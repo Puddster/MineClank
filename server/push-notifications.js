@@ -40,14 +40,14 @@ export class PushNotifications {
         return this.vapid?.publicKey ?? null;
     }
 
-    async subscribe(subscription) {
+    async subscribe(userId, subscription) {
         const validated = validatePushSubscription(subscription);
-        await this.store.saveSubscription(validated);
+        await this.store.saveSubscription(userId, validated);
     }
 
-    async unsubscribe(endpoint) {
+    async unsubscribe(userId, endpoint) {
         if (typeof endpoint !== 'string' || endpoint.length > 2048) throw new Error('Invalid push endpoint');
-        await this.store.deleteSubscription(endpoint);
+        await this.store.deleteSubscription(userId, endpoint);
     }
 
     async deliver(subscription, payload) {
@@ -56,28 +56,30 @@ export class PushNotifications {
             await this.send(subscription, JSON.stringify(payload), { vapidDetails: this.vapid, TTL: 300, timeout: 10000 });
         } catch (error) {
             if (error.statusCode === 404 || error.statusCode === 410) {
-                await this.store.deleteSubscription(subscription.endpoint).catch(() => {});
+                await this.store.deleteExpiredSubscription(subscription.endpoint).catch(() => {});
             }
             throw new Error('Push delivery failed');
         }
     }
 
-    async test(endpoint) {
-        const subscription = await this.store.getSubscription(endpoint);
+    async test(userId, endpoint) {
+        const subscription = await this.store.getSubscription(userId, endpoint);
         if (!subscription) throw new Error('This device is not subscribed');
         await this.deliver(subscription, { title: 'MineClank', body: 'Test notification' });
     }
 
-    broadcast(payload) {
+    // Sends to one user's devices only.
+    sendToUser(userId, payload) {
+        if (!userId) return Promise.resolve();
         if (this.queued >= 100) return Promise.resolve();
         this.queued += 1;
-        const delivery = this.queue.then(() => this.deliverBroadcast(payload));
+        const delivery = this.queue.then(() => this.deliverToUser(userId, payload));
         this.queue = delivery.catch(() => {}).finally(() => { this.queued -= 1; });
         return delivery;
     }
 
-    async deliverBroadcast(payload) {
-        const subscriptions = await this.store.listSubscriptions();
+    async deliverToUser(userId, payload) {
+        const subscriptions = await this.store.listSubscriptions(userId);
         for (let index = 0; index < subscriptions.length; index += 8) {
             await Promise.allSettled(subscriptions.slice(index, index + 8).map(subscription => this.deliver(subscription, payload)));
         }

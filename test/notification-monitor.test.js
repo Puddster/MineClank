@@ -6,10 +6,11 @@ import { NotificationMonitor } from '../server/notification-monitor.js';
 
 test('notifies once per crossing, connection loss, death, and incoming message', () => {
     const manager = new EventEmitter();
-    manager.getSnapshot = () => [{ id: 'alpha', username: 'Alice' }];
+    manager.getBot = id => (id === 'alpha' ? { id: 'alpha', username: 'Alice' } : null);
+    manager.ownerOf = id => (id === 'alpha' ? 'owner-1' : null);
     const settings = { get: () => ({ ...defaultNotificationSettings, disconnect: true, directMessage: true, lowHealth: true, death: true, nearbyPlayer: true }) };
     const messages = [];
-    const push = { broadcast: async payload => { messages.push(payload.body); } };
+    const push = { sendToUser: async (userId, payload) => { assert.equal(userId, 'owner-1'); messages.push(payload.body); } };
     let time = 0;
     const monitor = new NotificationMonitor(manager, settings, push, { now: () => time });
     const bot = { id: 'alpha', status: 'online', playerStats: { health: 6, isAlive: true }, onlinePlayers: [{ username: 'Bob', distance: 5 }] };
@@ -31,10 +32,11 @@ test('notifies once per crossing, connection loss, death, and incoming message',
 
 test('handles low hunger and air, unknown players, cooldowns and reconnects', () => {
     const manager = new EventEmitter();
-    manager.getSnapshot = () => [{ id: 'alpha', username: 'Alice' }];
+    manager.getBot = id => (id === 'alpha' ? { id: 'alpha', username: 'Alice' } : null);
+    manager.ownerOf = id => (id === 'alpha' ? 'owner-1' : null);
     const settings = { get: () => ({ ...defaultNotificationSettings, lowHunger: true, lowAir: true, nearbyPlayer: true, disconnect: true }) };
     const messages = [];
-    const push = { broadcast: async payload => { messages.push(payload.body); } };
+    const push = { sendToUser: async (userId, payload) => { assert.equal(userId, 'owner-1'); messages.push(payload.body); } };
     let time = 0;
     const monitor = new NotificationMonitor(manager, settings, push, { now: () => time });
     const bot = { id: 'alpha', status: 'online', playerStats: { food: 6, oxygenLevel: 5 }, onlinePlayers: [
@@ -56,10 +58,11 @@ test('handles low hunger and air, unknown players, cooldowns and reconnects', ()
 
 test('combines nearby players and limits notifications to one per minute', () => {
     const manager = new EventEmitter();
-    manager.getSnapshot = () => [{ id: 'alpha', username: 'Alice' }];
+    manager.getBot = id => (id === 'alpha' ? { id: 'alpha', username: 'Alice' } : null);
+    manager.ownerOf = id => (id === 'alpha' ? 'owner-1' : null);
     const settings = { get: () => ({ ...defaultNotificationSettings, nearbyPlayer: true }) };
     const messages = [];
-    const push = { broadcast: async payload => { messages.push(payload.body); } };
+    const push = { sendToUser: async (userId, payload) => { assert.equal(userId, 'owner-1'); messages.push(payload.body); } };
     let time = 0;
     const timers = [];
     const monitor = new NotificationMonitor(manager, settings, push, {
@@ -97,14 +100,31 @@ test('combines nearby players and limits notifications to one per minute', () =>
 
 test('does not mistake respawn state for death', () => {
     const manager = new EventEmitter();
-    manager.getSnapshot = () => [{ id: 'alpha' }];
+    manager.getBot = id => (id === 'alpha' ? { id: 'alpha' } : null);
+    manager.ownerOf = id => (id === 'alpha' ? 'owner-1' : null);
     const settings = { get: () => ({ ...defaultNotificationSettings, death: true }) };
     const messages = [];
-    const monitor = new NotificationMonitor(manager, settings, { broadcast: async payload => { messages.push(payload.body); } });
+    const monitor = new NotificationMonitor(manager, settings, { sendToUser: async (userId, payload) => { assert.equal(userId, 'owner-1'); messages.push(payload.body); } });
     manager.emit('bot-state', { id: 'alpha', status: 'online', playerStats: { isAlive: false }, onlinePlayers: [] });
     assert.deepEqual(messages, []);
     manager.emit('bot-death', { id: 'alpha' });
     manager.emit('bot-state', { id: 'alpha', status: 'online', playerStats: { isAlive: false }, onlinePlayers: [] });
     assert.deepEqual(messages, ['Bot died']);
+    monitor.close();
+});
+test('notifies only the bot owner and nobody for an unowned bot', () => {
+    const manager = new EventEmitter();
+    let owner = null;
+    manager.getBot = () => ({ id: 'alpha', username: 'Alice' });
+    manager.ownerOf = () => owner;
+    const settings = { get: () => ({ ...defaultNotificationSettings, directMessage: true }) };
+    const sent = [];
+    const monitor = new NotificationMonitor(manager, settings, { sendToUser: async (userId, payload) => { sent.push([userId, payload.title]); } });
+    const message = { id: 'alpha', entry: { direction: 'incoming', player: 'Bob', text: 'hi' } };
+    manager.emit('bot-direct-message', message);
+    assert.deepEqual(sent, []);
+    owner = 'owner-2';
+    manager.emit('bot-direct-message', message);
+    assert.deepEqual(sent, [['owner-2', 'MineClank: Alice']]);
     monitor.close();
 });

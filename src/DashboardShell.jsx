@@ -69,7 +69,7 @@ export default function DashboardShell({
               <div className="selected-heading">
                 <div className="selected-identity">
                   <span className={`selected-avatar status-${selectedBot.status}`}><Bot size={22} /></span>
-                  <div><span className="panel-kicker">BOT PROFILE / {selectedBot.id}</span><h2>{selectedBot.username}</h2></div>
+                  <div><span className="panel-kicker">BOT PROFILE / {selectedBot.slug}</span><h2>{selectedBot.username}</h2></div>
                 </div>
                 <BotLifecycleActions bot={selectedBot} isPending={isPending} sendAction={sendAction} />
               </div>

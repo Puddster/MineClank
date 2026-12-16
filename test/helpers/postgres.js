@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import pg from 'pg';
 import { createPool, runMigrations } from '../../server/database.js';
@@ -39,4 +39,15 @@ export async function createTestPool(t) {
     });
     await runMigrations(pool, { logger: {} });
     return pool;
+}
+
+export async function insertUser(pool, email = `user-${randomBytes(4).toString('hex')}@example.test`, id = randomUUID()) {
+    const { rows } = await pool.query('INSERT INTO users (id, email) VALUES ($1, $2) RETURNING id', [id, email]);
+    return rows[0].id;
+}
+
+export async function insertBot(pool, { id = randomUUID(), ownerId = null, slug = `bot-${randomBytes(3).toString('hex')}` } = {}) {
+    const profile = { username: slug, host: 'server.test', port: 25565, auth: 'offline', physicsEnabled: true, onJoin: [], quickCommands: [] };
+    const { rows } = await pool.query('INSERT INTO bots (id, owner_id, slug, profile) VALUES ($1, $2, $3, $4) RETURNING id', [id, ownerId, slug, profile]);
+    return rows[0].id;
 }

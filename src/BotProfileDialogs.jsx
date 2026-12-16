@@ -11,8 +11,8 @@ function BotProfileEditor({ draft, setDraft, onSave, error, connection, isPendin
         <span className="panel-kicker">{draft.mode === 'edit' ? 'EDIT BOT PROFILE' : 'NEW BOT PROFILE'}</span>
         <h3>{draft.mode === 'edit' ? `Edit ${draft.username}` : 'Add a bot'}</h3>
         <label>
-          <span>Bot ID</span>
-          <input autoFocus={draft.mode === 'create'} required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,47}" title="Use 1-48 letters, numbers, underscores, or hyphens; start with a letter or number." disabled={draft.mode === 'edit'} value={draft.id} onChange={update('id')} />
+          <span>Bot name</span>
+          <input autoFocus={draft.mode === 'create'} required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,47}" title="Use 1-48 letters, numbers, underscores, or hyphens; start with a letter or number." disabled={draft.mode === 'edit'} value={draft.slug} onChange={update('slug')} />
         </label>
         <label>
           <span>Minecraft username</span>
