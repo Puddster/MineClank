@@ -1,16 +1,17 @@
 import { Ban, Bot, CircleStop, Eye, RefreshCw, ShieldCheck, Undo2 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { adminAction, auditActionLabels, describeAuditTarget, formatTime } from './admin-client.js'
+import AdminStats from './AdminStats.jsx'
 import ThemeToggle from './ThemeToggle.jsx'
 import UserMenu from './UserMenu.jsx'
 
 const adminStateLabels = { killed: 'Stopped by admin', blocked: 'Blocked' }
 
-async function fetchAdminData() {
-  const [users, bots, audit] = await Promise.all([
-    adminAction('admin:users'), adminAction('admin:bots'), adminAction('admin:audit', { limit: 100 })
+async function fetchAdminData(days) {
+  const [users, bots, audit, stats] = await Promise.all([
+    adminAction('admin:users'), adminAction('admin:bots'), adminAction('admin:audit', { limit: 100 }), adminAction('admin:stats', { days })
   ])
-  return { users: users.users, bots: bots.bots, entries: audit.entries }
+  return { users: users.users, bots: bots.bots, entries: audit.entries, stats }
 }
 
 function askReason(question) {
@@ -127,7 +128,8 @@ function AuditLog({ entries }) {
 }
 
 export default function AdminPage({ user, canSignOut, theme }) {
-  const [data, setData] = useState({ users: [], bots: [], entries: [] })
+  const [data, setData] = useState({ users: [], bots: [], entries: [], stats: null })
+  const [days, setDays] = useState(30)
   const [status, setStatus] = useState({ loading: true, busy: false, error: '' })
 
   // Results are applied from promise callbacks so the effect itself sets no state.
@@ -141,12 +143,18 @@ export default function AdminPage({ user, canSignOut, theme }) {
 
   const refresh = useCallback(() => {
     setStatus(current => ({ ...current, loading: true, error: '' }))
-    apply(fetchAdminData())
-  }, [apply])
+    apply(fetchAdminData(days))
+  }, [apply, days])
 
   useEffect(() => {
-    apply(fetchAdminData())
+    apply(fetchAdminData(30))
   }, [apply])
+
+  function changeDays(next) {
+    setDays(next)
+    setStatus(current => ({ ...current, loading: true, error: '' }))
+    apply(fetchAdminData(next))
+  }
 
   function viewAs(userId) {
     setStatus(current => ({ ...current, busy: true, error: '' }))
@@ -158,7 +166,7 @@ export default function AdminPage({ user, canSignOut, theme }) {
 
   function runAction(type, values) {
     setStatus(current => ({ ...current, busy: true, error: '' }))
-    apply(adminAction(type, values).then(fetchAdminData))
+    apply(adminAction(type, values).then(() => fetchAdminData(days)))
   }
 
   return (
@@ -179,6 +187,7 @@ export default function AdminPage({ user, canSignOut, theme }) {
         </button>
       </section>
       {status.error && <div className="error-banner" role="alert">{status.error}</div>}
+      <AdminStats stats={data.stats} days={days} onDaysChange={changeDays} loading={status.loading} />
       <UsersTable users={data.users} currentUserId={user.id} busy={status.busy} onAction={runAction} onViewAs={viewAs} />
       <BotsTable bots={data.bots} busy={status.busy} onAction={runAction} />
       <AuditLog entries={data.entries} />

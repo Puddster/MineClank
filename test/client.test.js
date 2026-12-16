@@ -201,3 +201,22 @@ test('admin requests post JSON and surface server errors', async () => {
     assert.equal(describeAuditTarget({ targetType: 'bot', targetId: 'x', metadata: { slug: 'miner', username: 'Ana' } }), 'miner (Ana)');
     assert.equal(describeAuditTarget({ targetType: 'user', targetId: 'x', metadata: { email: 'a@b.test' } }), 'a@b.test');
 });
+
+test('stats axes round up to clean maxima and label only a few days', async () => {
+    const { axisDays, niceMax } = await import('../src/admin-stats.js');
+    assert.deepEqual([0, 1, 3, 7, 12, 99, 101, 4500].map(niceMax), [1, 1, 5, 10, 20, 100, 200, 5000]);
+    const days = Array.from({ length: 31 }, (_, index) => ({ day: `2026-12-${String(index + 1).padStart(2, '0')}` }));
+    assert.deepEqual(axisDays(days), ['2026-12-01', '2026-12-16', '2026-12-31']);
+    assert.deepEqual(axisDays(days.slice(0, 2)), ['2026-12-01', '2026-12-02']);
+});
+
+test('long stat ranges are summed by week', async () => {
+    const { bucketDaily } = await import('../src/admin-stats.js');
+    const daily = Array.from({ length: 366 }, (_, index) => ({ day: `d${index}`, connects: 1, disconnects: 0, authFailures: 0, commands: 2 }));
+    const { unit, buckets } = bucketDaily(daily);
+    assert.equal(unit, 'week');
+    assert.equal(buckets.length, 53);
+    assert.deepEqual(buckets[0], { day: 'd0', connects: 7, disconnects: 0, authFailures: 0, commands: 14 });
+    assert.equal(buckets.at(-1).connects, 2, 'the last partial week holds the remaining days');
+    assert.equal(bucketDaily(daily.slice(0, 91)).unit, 'day');
+});

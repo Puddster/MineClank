@@ -74,6 +74,8 @@ Admins open **Admin** from the user menu (`/admin`) to see every user and bot an
 
 - **View as** a user. The admin's dashboard shows that user's bots, logs, chat, DMs, saved messages and settings, with a banner at the top. The view is read-only: the server refuses every change, whatever the page shows. The user is not notified. It applies only to the admin's current session (with proxy sign-in, to the admin until **Stop viewing** or a server restart) and ends at sign-out.
 
+The **Stats** section charts recorded bot activity over 7 days to a year: connections, kicks and disconnects with their reasons, deaths, Microsoft sign-in failures, the most-used servers and commands, and bots per user. Commands are recorded as the full command line, but the arguments of sign-in commands such as `/login` and `/register` are replaced with `[redacted]`, and plain chat is not recorded. Raw events are deleted after `BOT_EVENT_RETENTION_DAYS` (default 365; `0` keeps them forever).
+
 Every admin action is written to the `audit_log` table with who did it, when, from which address and why, in the same transaction as the change. The table refuses updates and deletes.
 
 ### Google (default)

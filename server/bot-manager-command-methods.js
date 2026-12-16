@@ -9,6 +9,7 @@ export const botManagerCommandMethods = {
         this.requireOnlineBot(record).chat(text);
         this.appendLog(record, `You: ${text}`);
         this.appendDirectMessage(record, parseOutgoingDirectMessage(text));
+        this.emit('bot-command', { id: record.id, command: text });
         return { id, sent: text };
     },
 

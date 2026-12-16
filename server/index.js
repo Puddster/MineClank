@@ -15,6 +15,7 @@ import { PushNotifications } from './push-notifications.js';
 import { NotificationMonitor } from './notification-monitor.js';
 import { AuditLog } from './audit-log.js';
 import { Admin } from './admin.js';
+import { BotEvents, retentionDaysFrom } from './bot-events.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dataDir = resolve(projectRoot, process.env.MINECLANK_DATA_DIR || '.data');
@@ -46,6 +47,7 @@ const auth = createAuth({
 if (!authConfig.adminEmails.length) console.warn('[server] ADMIN_EMAILS is empty; nobody will have admin access');
 const purgeTimer = setInterval(() => {
     sessions.purgeExpired().catch(error => console.warn(`[server] Unable to purge expired sessions: ${error.message}`));
+    botEvents?.purge().catch(error => console.warn(`[server] Unable to purge old bot events: ${error.message}`));
 }, 60 * 60 * 1000);
 purgeTimer.unref();
 const botSettings = new BotSettings(pool, {
@@ -72,7 +74,9 @@ const pushNotifications = await new PushNotifications(notificationSettings, { su
 const notificationMonitor = new NotificationMonitor(manager, notificationSettings, pushNotifications);
 // Pins and notification settings are removed with their bot by the database; message pins are not.
 await pinBoards.deleteOrphanMessagePins();
-const admin = new Admin({ pool, manager, users, botSettings, auditLog: new AuditLog(pool), auth });
+const botEvents = new BotEvents(pool, { retentionDays: retentionDaysFrom(process.env.BOT_EVENT_RETENTION_DAYS) });
+botEvents.attach(manager);
+const admin = new Admin({ pool, manager, users, botSettings, auditLog: new AuditLog(pool), auth, botEvents });
 const controlServer = createControlServer({ manager, auth, admin, savedMessages, pinBoards, notificationSettings, pushNotifications, notificationMonitor });
 const address = await controlServer.listen();
 console.info(`[server] Listening on ${address.address}:${address.port} (sign-in: ${authConfig.provider})`);
@@ -89,6 +93,8 @@ async function shutdown(signal) {
     await manager.close();
     await controlServer.close();
     await pushNotifications.close();
+    // Stopping bots records their last events; write them before closing the pool.
+    await botEvents.close();
     await pool.end();
 }
 

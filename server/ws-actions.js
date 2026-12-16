@@ -139,6 +139,7 @@ export function createActionHandlers({ admin = null, manager, savedMessages, pin
         })],
         ['admin:users', adminAction('admin.read', async service => ({ users: await service.listUsers() }))],
         ['admin:bots', adminAction('admin.read', async service => ({ bots: await service.listBots() }))],
+        ['admin:stats', adminAction('admin.read', (service, request) => service.stats({ days: request.days }))],
         ['admin:audit', adminAction('admin.read', async (service, request) => ({
             entries: await service.listAudit({ limit: request.limit, before: request.before })
         }))],

@@ -990,3 +990,16 @@ test('blocking an owner stops all of their bots until unblocked', async t => {
     bots.at(-1).emit('spawn');
     assert.equal((await restart).status, 'online');
 });
+
+test('sending chat or a command emits it for stats', async t => {
+    const { manager, bots } = await setupManager(t);
+    const starting = manager.start('alpha');
+    await tick();
+    bots.at(-1).emit('spawn');
+    await starting;
+    const sent = [];
+    manager.on('bot-command', event => sent.push(event));
+    manager.sendCommand('alpha', '  /home base ');
+    manager.sendCommand('alpha', 'hello');
+    assert.deepEqual(sent, [{ id: 'alpha', command: '/home base' }, { id: 'alpha', command: 'hello' }]);
+});

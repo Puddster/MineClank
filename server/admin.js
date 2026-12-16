@@ -19,8 +19,8 @@ function requireUuid(id, message) {
 // Admin actions. Each change is saved together with its audit entry in one transaction and only then
 // applied to running bots and sessions, so nothing happens that the audit log does not show.
 export class Admin {
-    constructor({ pool, manager, users, botSettings, auditLog, auth }) {
-        Object.assign(this, { pool, manager, users, botSettings, auditLog, auth });
+    constructor({ pool, manager, users, botSettings, auditLog, auth, botEvents = null }) {
+        Object.assign(this, { pool, manager, users, botSettings, auditLog, auth, botEvents });
     }
 
     audit(context, entry, client) {
@@ -153,6 +153,34 @@ export class Admin {
                 ownerEmail: ownerId ? owners.get(ownerId) ?? null : null
             };
         });
+    }
+
+    // Everything the admin dashboard charts: users and bots now, plus recorded bot activity over `days`.
+    async stats({ days } = {}) {
+        if (!this.botEvents) throw new Error('Stats are unavailable');
+        const activity = await this.botEvents.stats({ days });
+        const { rows: [users] } = await this.pool.query(`
+            SELECT count(*)::int AS total,
+                count(*) FILTER (WHERE status = 'blocked')::int AS blocked,
+                count(*) FILTER (WHERE last_login_at >= $1
+                    OR EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = users.id AND s.last_seen_at >= $1))::int AS active
+            FROM users
+        `, [activity.since]);
+        const bots = this.manager.getSnapshot();
+        const owners = await this.users.list();
+        return {
+            ...activity,
+            users,
+            bots: {
+                total: bots.length,
+                online: bots.filter(bot => bot.status === 'online').length,
+                blocked: bots.filter(bot => bot.adminState?.state === 'blocked').length
+            },
+            botsPerUser: owners.filter(user => user.botCount > 0)
+                .map(user => ({ userId: user.id, email: user.email, count: user.botCount }))
+                .sort((a, b) => b.count - a.count || a.email.localeCompare(b.email))
+                .slice(0, 15)
+        };
     }
 
     listAudit({ limit, before } = {}) {
