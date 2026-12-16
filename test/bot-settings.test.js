@@ -47,6 +47,8 @@ databaseTest('imports legacy profiles once, unowned, and persists profile and au
         slug: 'beta',
         ownerId: owner,
         legacyAuthDir: null,
+        adminState: null,
+        ownerBlocked: false,
         ...profile('Beta'),
         quickCommands: ['/bal', '/spawn'],
         profilesFolder: join(authDir, beta.id),

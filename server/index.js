@@ -13,6 +13,8 @@ import { createControlServer } from './ws.js';
 import { NotificationSettings } from './notification-settings.js';
 import { PushNotifications } from './push-notifications.js';
 import { NotificationMonitor } from './notification-monitor.js';
+import { AuditLog } from './audit-log.js';
+import { Admin } from './admin.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dataDir = resolve(projectRoot, process.env.MINECLANK_DATA_DIR || '.data');
@@ -70,7 +72,8 @@ const pushNotifications = await new PushNotifications(notificationSettings, { su
 const notificationMonitor = new NotificationMonitor(manager, notificationSettings, pushNotifications);
 // Pins and notification settings are removed with their bot by the database; message pins are not.
 await pinBoards.deleteOrphanMessagePins();
-const controlServer = createControlServer({ manager, auth, savedMessages, pinBoards, notificationSettings, pushNotifications, notificationMonitor });
+const admin = new Admin({ pool, manager, users, botSettings, auditLog: new AuditLog(pool), auth });
+const controlServer = createControlServer({ manager, auth, admin, savedMessages, pinBoards, notificationSettings, pushNotifications, notificationMonitor });
 const address = await controlServer.listen();
 console.info(`[server] Listening on ${address.address}:${address.port} (sign-in: ${authConfig.provider})`);
 console.info(`[server] Loaded ${manager.getSnapshot().length} bot config(s)`);

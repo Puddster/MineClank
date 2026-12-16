@@ -138,6 +138,7 @@ export class BotManager extends EventEmitter {
             port: record.config.port,
             profile: profileSnapshot(record.config),
             autoStart: record.autoStart,
+            adminState: record.adminState ? { ...record.adminState } : null,
             authentication: { ...record.authentication },
             skinUrl: record.skinUrl || onlinePlayers.find(player => player.isSelf)?.skinUrl || null,
             status: record.status,
@@ -152,9 +153,22 @@ export class BotManager extends EventEmitter {
         };
     }
 
+    // Blocks are checked here and again before each connection attempt.
+    assertStartAllowed(record) {
+        if (record.ownerBlocked) throw new Error('This account has been blocked');
+        if (record.adminState?.state === 'blocked') throw new Error('Blocked by admin');
+    }
+
     start(id) {
         const record = this.requireRecord(id);
         if (this.shuttingDown) throw new Error('Bot manager is shutting down');
+        this.assertStartAllowed(record);
+        // A kill lasts until someone starts the bot again.
+        if (record.adminState?.state === 'killed') {
+            record.adminState = null;
+            void this.botSettings?.setAdminState?.(id, 'none')
+                .catch(error => this.logger.warn(`[bots] Unable to clear admin stop for ${id}: ${error.message}`));
+        }
         if (record.status === 'online') return Promise.resolve(this.publicState(record));
         if (record.connectPromise) return record.connectPromise;
 
@@ -164,7 +178,7 @@ export class BotManager extends EventEmitter {
         return this.queueConnection(record);
     }
 
-    async stop(id) {
+    async stop(id, { message = 'Stopped from dashboard' } = {}) {
         const record = this.requireRecord(id);
         record.desired = false;
         clearTimeout(record.reconnectTimer);
@@ -202,7 +216,7 @@ export class BotManager extends EventEmitter {
             }, this.stopTimeoutMs);
             bot.once('end', finish);
             try {
-                bot.quit('Stopped from dashboard');
+                bot.quit(message);
             } catch {
                 finish();
             }
@@ -213,10 +227,41 @@ export class BotManager extends EventEmitter {
         await Promise.all([...this.records.keys()].map(id => this.stop(id)));
     }
 
+    // Applies an admin kill, block or unblock that has already been saved.
+    async applyAdminState(id, adminState) {
+        const record = this.requireRecord(id);
+        record.adminState = adminState;
+        if (adminState) {
+            const label = adminState.state === 'blocked' ? 'Blocked by admin' : 'Stopped by admin';
+            this.appendLog(record, adminState.reason ? `${label}: ${adminState.reason}` : label);
+            if (record.status !== 'stopped' || record.desired) await this.stop(id, { message: label });
+        } else {
+            this.appendLog(record, 'Unblocked by admin');
+        }
+        this.emitState(record);
+        return this.publicState(record);
+    }
+
+    // Stops every bot of a blocked user and keeps them from starting until the user is unblocked.
+    async setOwnerBlocked(ownerId, blocked) {
+        const records = [...this.records.values()].filter(record => record.ownerId === ownerId);
+        let stopped = 0;
+        for (const record of records) {
+            record.ownerBlocked = blocked;
+            if (blocked && (record.status !== 'stopped' || record.desired)) {
+                stopped += 1;
+                await this.stop(record.id, { message: 'Stopped by admin' });
+            }
+        }
+        return { bots: records.length, stopped };
+    }
+
     createRecord(config) {
         return {
             id: config.id,
             ownerId: config.ownerId ?? null,
+            adminState: config.adminState ?? null,
+            ownerBlocked: config.ownerBlocked === true,
             config,
             autoStart: config.autoStart ?? true,
             status: 'stopped',

@@ -1,8 +1,8 @@
-import { LogOut, UserRound } from 'lucide-react'
+import { LayoutDashboard, LogOut, ShieldCheck, UserRound } from 'lucide-react'
 import { useState } from 'react'
 import { signOut } from './auth-client.js'
 
-export default function UserMenu({ user, canSignOut }) {
+export default function UserMenu({ user, canSignOut, onAdminPage = false }) {
   const [signingOut, setSigningOut] = useState(false)
   const [error, setError] = useState('')
   const name = user.displayName || user.email
@@ -27,6 +27,11 @@ export default function UserMenu({ user, canSignOut }) {
       <span className="user-name" title={user.email}>
         {name}{user.role === 'admin' && <span className="user-role">ADMIN</span>}
       </span>
+      {user.role === 'admin' && (onAdminPage ? (
+        <a className="user-menu-link" href="/" title="Back to the dashboard"><LayoutDashboard size={14} /> Dashboard</a>
+      ) : (
+        <a className="user-menu-link" href="/admin" title="Users, bots and audit log"><ShieldCheck size={14} /> Admin</a>
+      ))}
       {canSignOut && (
         <button className="user-sign-out" type="button" onClick={handleSignOut} disabled={signingOut}
           aria-label="Sign out" title={error || 'Sign out'}>

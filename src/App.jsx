@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import AdminPage from './AdminPage.jsx'
 import Dashboard from './Dashboard.jsx'
 import LoginPage from './LoginPage.jsx'
 import { fetchCurrentUser, readAuthError } from './auth-client.js'
@@ -28,6 +29,10 @@ export default function App() {
   }, [authError, applyResult])
 
   if (session.status === 'signed-in') {
+    // The server checks every admin request; this only decides which page to draw.
+    if (window.location.pathname === '/admin' && session.user.role === 'admin') {
+      return <AdminPage user={session.user} canSignOut={session.canSignOut} theme={theme} />
+    }
     return <Dashboard user={session.user} canSignOut={session.canSignOut} theme={theme} onConnectionLost={refreshSession} />
   }
   return <LoginPage session={session} error={authError} theme={theme} onRetry={refreshSession} />

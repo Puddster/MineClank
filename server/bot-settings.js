@@ -30,7 +30,16 @@ function parseLegacyAutoStart(filePath) {
     return settings.autoStart;
 }
 
-const botColumns = 'id, slug, owner_id AS "ownerId", profile, auto_start AS "autoStart", legacy_auth_dir AS "legacyAuthDir"';
+const botColumns = `id, slug, owner_id AS "ownerId", profile, auto_start AS "autoStart", legacy_auth_dir AS "legacyAuthDir",
+    admin_state AS "adminState", admin_reason AS "adminReason", admin_at AS "adminAt",
+    COALESCE((SELECT u.status = 'blocked' FROM users u WHERE u.id = bots.owner_id), false) AS "ownerBlocked"`;
+
+export const ADMIN_STATES = Object.freeze(['none', 'killed', 'blocked']);
+
+export function adminStateOf(row) {
+    if (!row.adminState || row.adminState === 'none') return null;
+    return { state: row.adminState, reason: row.adminReason ?? null, at: row.adminAt ? new Date(row.adminAt).toISOString() : null };
+}
 
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -42,6 +51,8 @@ function toConfig(row, authDir) {
         slug: row.slug,
         ownerId: row.ownerId ?? null,
         legacyAuthDir: row.legacyAuthDir ?? null,
+        adminState: adminStateOf(row),
+        ownerBlocked: row.ownerBlocked === true,
         profilesFolder: resolve(authDir, row.id),
         autoStart: row.autoStart
     };
@@ -144,6 +155,21 @@ export class BotSettings {
     async deleteProfile(id) {
         const result = await this.pool.query('DELETE FROM bots WHERE id = $1', [requireBotId(id)]);
         if (!result.rowCount) throw new Error(`Unknown bot: ${id}`);
+    }
+
+    // Pass a transaction client to commit the change together with its audit entry.
+    async setAdminState(id, state, { reason = null, actorId = null } = {}, client = this.pool) {
+        if (!ADMIN_STATES.includes(state)) throw new Error('Invalid admin state');
+        const { rows } = await client.query(`
+            UPDATE bots SET admin_state = $2,
+                admin_reason = CASE WHEN $2 = 'none' THEN NULL ELSE $3 END,
+                admin_by = CASE WHEN $2 = 'none' THEN NULL ELSE $4::uuid END,
+                admin_at = CASE WHEN $2 = 'none' THEN NULL ELSE now() END
+            WHERE id = $1
+            RETURNING admin_state AS "adminState", admin_reason AS "adminReason", admin_at AS "adminAt"
+        `, [requireBotId(id), state, reason, actorId]);
+        if (!rows.length) throw new Error(`Unknown bot: ${id}`);
+        return adminStateOf(rows[0]);
     }
 
     async clearLegacyAuthDir(id) {

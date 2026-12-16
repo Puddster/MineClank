@@ -74,6 +74,13 @@ export default function DashboardShell({
                 <BotLifecycleActions bot={selectedBot} isPending={isPending} sendAction={sendAction} />
               </div>
               <BotMetrics bot={selectedBot} />
+              {selectedBot.adminState && (
+                <div className="error-banner admin-notice" role="status">
+                  <strong>{selectedBot.adminState.state === 'blocked' ? 'Blocked by admin' : 'Stopped by admin'}</strong>
+                  {selectedBot.adminState.reason && <>: {selectedBot.adminState.reason}</>}
+                  {selectedBot.adminState.state === 'killed' && ' — you can start it again.'}
+                </div>
+              )}
               {selectedBot.lastError && <div className="error-banner">{selectedBot.lastError}</div>}
               <PinBoard bot={selectedBot} pinBoard={panelProps.pinBoard} inventorySlots={inventorySlots}
                 savedMessages={panelProps.savedMessages} onActivate={panelProps.onActivatePin} />

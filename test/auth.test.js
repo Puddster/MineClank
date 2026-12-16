@@ -130,7 +130,7 @@ async function openAuthServer(t, { provider = 'google', claims, allowedEmails = 
     const app = createControlServer({ manager, auth, staticDir: 'missing-dist-for-test', allowedOrigins: [] });
     const address = await app.listen(0, '127.0.0.1');
     t.after(() => app.close());
-    return { pool, oidc, origin: `http://127.0.0.1:${address.port}`, port: address.port };
+    return { pool, oidc, auth, origin: `http://127.0.0.1:${address.port}`, port: address.port };
 }
 
 function cookiesFrom(response) {
@@ -233,4 +233,17 @@ databaseTest('proxy sign-in trusts the identity header and still applies the all
     assert.equal(me.user.role, 'admin');
     assert.equal(me.canSignOut, false);
     assert.equal((await fetch(`${origin}/api/me`, { headers: { 'x-auth-request-user': 'eve@elsewhere.test' } })).status, 401);
+});
+
+databaseTest('revoking a user ends proxy sign-in at once despite the identity cache', async t => {
+    const { pool, auth, origin } = await openAuthServer(t, { provider: 'proxy' });
+    const headers = { 'x-auth-request-user': 'ana', 'x-auth-request-email': 'ana@team.test' };
+    const me = await (await fetch(`${origin}/api/me`, { headers })).json();
+    const events = [];
+    auth.on('user-revoked', userId => events.push(userId));
+    await pool.query("UPDATE users SET status = 'blocked' WHERE id = $1", [me.user.id]);
+    assert.equal((await fetch(`${origin}/api/me`, { headers })).status, 200, 'cached for up to a minute');
+    assert.equal(await auth.revokeUser(me.user.id), 0);
+    assert.deepEqual(events, [me.user.id]);
+    assert.equal((await fetch(`${origin}/api/me`, { headers })).status, 401);
 });

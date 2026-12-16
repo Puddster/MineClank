@@ -64,6 +64,16 @@ Configure sign-in first (see [Sign-in](#sign-in)); the quickest local option is 
 
 Everyone signs in before using the dashboard. Set `ADMIN_EMAILS` to the administrators' addresses; they can always sign in and are given the admin role. Everyone else must match `ALLOWED_EMAILS`, a comma-separated list of exact addresses, `*@example.com` for a whole domain, or `*` for any account. The list is checked at every sign-in, so removing an address stops new sign-ins for it. Accounts are matched by verified email address.
 
+### Admin controls
+
+Admins open **Admin** from the user menu (`/admin`) to see every user and bot and the audit log. From there they can:
+
+- **Stop** a bot immediately. It stays stopped (and skips auto-start) until its owner starts it again.
+- **Block** a bot. It stops and cannot be started, also by auto-start, until an admin unblocks it. The owner sees "Blocked by admin" and the reason.
+- **Block** a user. Their sessions end and their open dashboards close, all their bots stop, and they cannot sign in or start bots until unblocked. Admins (and yourself) cannot be blocked; remove an address from `ADMIN_EMAILS` first, and it loses the admin role at its next sign-in.
+
+Every admin action is written to the `audit_log` table with who did it, when, from which address and why, in the same transaction as the change. The table refuses updates and deletes.
+
 ### Google (default)
 
 1. In the Google Cloud console, create an OAuth client of type **Web application**.

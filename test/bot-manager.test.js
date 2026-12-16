@@ -942,3 +942,51 @@ test('serializes completion requests and drops stale queued prefixes', async t =
     assert.deepEqual(bots[0].completionRequests.map(request => request.command), ['/slow', '/new']);
     assert.equal(bots[0].maxConcurrentCompletions, 1);
 });
+test('admin blocks keep a bot from starting and a kill lasts until the next start', async t => {
+    const { manager, bots } = await setupManager(t);
+    const starting = manager.start('alpha');
+    await tick();
+    bots[0].emit('spawn');
+    assert.equal((await starting).status, 'online');
+
+    const killed = await manager.applyAdminState('alpha', { state: 'killed', reason: 'too loud', at: null });
+    assert.equal(killed.status, 'stopped');
+    assert.deepEqual(killed.adminState, { state: 'killed', reason: 'too loud', at: null });
+    assert.match(manager.records.get('alpha').logs.at(-1).text, /Stopped by admin: too loud/);
+    assert.deepEqual((await manager.startAllSequential()).find(outcome => outcome.id === 'alpha'), { id: 'alpha', status: 'held-by-admin' });
+
+    const restart = manager.start('alpha');
+    assert.equal(manager.getBot('alpha').adminState, null, 'starting again clears a kill');
+    await tick();
+    bots.at(-1).emit('spawn');
+    assert.equal((await restart).status, 'online');
+
+    const blocked = await manager.applyAdminState('alpha', { state: 'blocked', reason: null, at: null });
+    assert.equal(blocked.status, 'stopped');
+    assert.throws(() => manager.start('alpha'), /Blocked by admin/);
+    await assert.rejects(manager.startMicrosoftAuthentication('alpha'), /Blocked by admin/);
+    await manager.applyAdminState('alpha', null);
+    const unblocked = manager.start('alpha');
+    await tick();
+    bots.at(-1).emit('spawn');
+    assert.equal((await unblocked).status, 'online');
+});
+
+test('blocking an owner stops all of their bots until unblocked', async t => {
+    const { manager, bots } = await setupManager(t);
+    manager.assignOwner(['alpha', 'beta'], 'owner-1');
+    const starting = manager.start('alpha');
+    await tick();
+    bots[0].emit('spawn');
+    await starting;
+
+    assert.deepEqual(await manager.setOwnerBlocked('owner-1', true), { bots: 2, stopped: 1 });
+    assert.equal(manager.getBot('alpha').status, 'stopped');
+    assert.throws(() => manager.start('beta'), /account has been blocked/);
+    assert.equal((await manager.startAllSequential()).every(outcome => ['held-by-admin', 'disabled'].includes(outcome.status)), true);
+    await manager.setOwnerBlocked('owner-1', false);
+    const restart = manager.start('beta');
+    await tick();
+    bots.at(-1).emit('spawn');
+    assert.equal((await restart).status, 'online');
+});

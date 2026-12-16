@@ -187,3 +187,17 @@ test('replaces pin boards on snapshot and updates only the affected bot', () => 
     assert.match(notice, /Restart the backend/);
     assert.deepEqual(pending, {});
 });
+test('admin requests post JSON and surface server errors', async () => {
+    const { adminAction, describeAuditTarget } = await import('../src/admin-client.js');
+    const requests = [];
+    const respond = (status, body) => async (url, options) => {
+        requests.push([url, options.method, JSON.parse(options.body)]);
+        return { ok: status < 400, status, json: async () => body };
+    };
+    assert.deepEqual(await adminAction('admin:users', { limit: 5, type: 'ignored' }, respond(200, { ok: true, result: { users: [] } })), { users: [] });
+    assert.deepEqual(requests[0], ['/api/admin/actions', 'POST', { limit: 5, type: 'admin:users' }]);
+    await assert.rejects(adminAction('admin:users', {}, respond(403, { ok: false, error: 'You do not have permission to do that' })), /permission/);
+    await assert.rejects(adminAction('admin:users', {}, respond(401, null)), /sign in again/);
+    assert.equal(describeAuditTarget({ targetType: 'bot', targetId: 'x', metadata: { slug: 'miner', username: 'Ana' } }), 'miner (Ana)');
+    assert.equal(describeAuditTarget({ targetType: 'user', targetId: 'x', metadata: { email: 'a@b.test' } }), 'a@b.test');
+});

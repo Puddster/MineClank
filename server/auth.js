@@ -227,10 +227,21 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
         return router;
     }
 
+    // Ends every session of the user and tells open sockets to close.
+    async function revokeUser(userId) {
+        const tokenHashes = await sessions.revokeUser(userId);
+        for (const [key, entry] of proxyCache) {
+            if (entry.identity.userId === userId) proxyCache.delete(key);
+        }
+        events.emit('user-revoked', userId);
+        return tokenHashes.length;
+    }
+
     return {
         provider: config.provider,
         authenticate,
         createRouter,
+        revokeUser,
         on: (event, listener) => events.on(event, listener)
     };
 }

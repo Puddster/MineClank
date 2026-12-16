@@ -18,6 +18,7 @@ export const botManagerConnectionMethods = {
 
     connectOnce(record) {
         if (!record.desired || this.shuttingDown) throw new Error('Bot start was cancelled');
+        this.assertStartAllowed(record);
         record.status = 'connecting';
         record.lastError = null;
         record.attempts += 1;

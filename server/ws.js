@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createActionDispatcher } from './ws-actions.js';
+import { ActionError, createActionDispatcher } from './ws-actions.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const distDir = resolve(projectRoot, 'dist');
@@ -28,6 +28,7 @@ export function createControlServer({
     pushNotifications,
     notificationMonitor,
     auth,
+    admin = null,
     allowedOrigins = process.env.ALLOWED_ORIGINS
         ? process.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim()).filter(Boolean)
         : (process.env.NODE_ENV === 'production' ? [] : ['http://localhost:5173', 'http://127.0.0.1:5173']),
@@ -69,7 +70,7 @@ export function createControlServer({
     const broadcastNotificationSettings = id => {
         sendToBotOwner(id, { type: 'notification-settings:update', id, settings: notificationSettings.get(id) });
     };
-    const dispatcher = createActionDispatcher({ manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings });
+    const dispatcher = createActionDispatcher({ admin, manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings });
 
     const validOrigin = (origin, request) => {
         if (typeof origin !== 'string') return false;
@@ -89,6 +90,49 @@ export function createControlServer({
         response.json({ ok: true });
     });
     app.use(auth.createRouter({ validOrigin }));
+    // Express's req.ip for WebSocket upgrades, which do not pass through Express: walks X-Forwarded-For
+    // only through proxies the 'trust proxy' setting trusts.
+    const upgradeIp = request => {
+        const trust = app.get('trust proxy fn');
+        const forwarded = String(request.headers['x-forwarded-for'] || '').split(',').map(part => part.trim()).filter(Boolean).reverse();
+        const addresses = [request.socket.remoteAddress, ...forwarded];
+        let index = 0;
+        while (index < addresses.length - 1 && trust(addresses[index], index)) index += 1;
+        return addresses[index] ?? null;
+    };
+    // userId is whose data is shown; actorId is who acts (they differ only when an admin impersonates).
+    const contextFor = (identity, ip) => ({
+        actorId: identity.userId,
+        actorEmail: identity.email ?? null,
+        userId: identity.userId,
+        role: identity.role,
+        impersonating: false,
+        readOnly: false,
+        ip
+    });
+
+    // Admin page requests go through the same dispatcher and checks as WebSocket actions.
+    app.post('/api/admin/actions', express.json({ limit: requestLimit }), async (request, response, next) => {
+        try {
+            if (!validOrigin(request.headers.origin, request)) return response.sendStatus(403);
+            const identity = await auth.authenticate(request);
+            if (!identity) return response.sendStatus(401);
+            const body = request.body;
+            if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.type !== 'string' || !body.type.startsWith('admin:')) {
+                return response.status(400).json({ ok: false, error: 'Unsupported action' });
+            }
+            response.set('Cache-Control', 'no-store');
+            try {
+                response.json({ ok: true, result: await dispatcher.dispatch(contextFor(identity, request.ip), body) });
+            } catch (error) {
+                response.status(error instanceof ActionError && /permission/.test(error.message) ? 403 : 400)
+                    .json({ ok: false, error: error.message });
+            }
+        } catch (error) {
+            next(error);
+        }
+    });
+
     app.get('/api/bots', async (request, response, next) => {
         try {
             const identity = await auth.authenticate(request);
@@ -126,10 +170,15 @@ export function createControlServer({
 
         webSockets.handleUpgrade(request, socket, head, client => {
             client.identity = identity;
-            // userId is whose data the socket sees; actorId is who is acting (they differ only when impersonating).
-            client.context = { actorId: identity.userId, userId: identity.userId, role: identity.role, impersonating: false, readOnly: false };
+            client.context = contextFor(identity, upgradeIp(request));
             webSockets.emit('connection', client, request);
         });
+    });
+
+    auth.on?.('user-revoked', userId => {
+        for (const client of webSockets.clients) {
+            if (client.context?.actorId === userId || client.context?.userId === userId) client.close(4003, 'Account blocked');
+        }
     });
 
     auth.on?.('session-revoked', tokenHash => {

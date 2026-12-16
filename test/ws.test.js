@@ -9,7 +9,7 @@ import { createControlServer } from '../server/ws.js';
 import { PinBoards } from '../server/pin-boards.js';
 import { NotificationSettings, defaultNotificationSettings } from '../server/notification-settings.js';
 import { PushNotifications } from '../server/push-notifications.js';
-import { BOT_NOT_FOUND, createActionHandlers, dispatchAction, PERMISSIONS, SCOPES } from '../server/ws-actions.js';
+import { BOT_NOT_FOUND, createActionHandlers, dispatchAction, PERMISSIONS, ROLE_PERMISSIONS, SCOPES } from '../server/ws-actions.js';
 import { createTestPool, databaseTest, insertBot, insertUser } from './helpers/postgres.js';
 
 const USER_ID = '11111111-1111-4111-8111-111111111111';
@@ -775,8 +775,10 @@ test('user actions act on the caller and the dispatcher refuses undeclared, unpe
     await assert.rejects(dispatchAction(actions, manager, ownerContext, { type: 'nope' }), /Unsupported action/);
     await assert.rejects(dispatchAction(actions, manager, { ...ownerContext, role: 'guest' }, { type: 'bot:command', id: ALPHA }), /permission/);
     await assert.rejects(dispatchAction(actions, manager, { ...ownerContext, userId: null }, { type: 'saved-message:create' }), /permission/);
-    for (const type of actions.keys()) {
-        await assert.rejects(dispatchAction(actions, manager, { ...ownerContext, readOnly: true }, { type, id: ALPHA }), /read-only/, type);
+    const mutating = [...actions].filter(([, action]) => PERMISSIONS[action.permission].mutates).map(([type]) => type);
+    assert.ok(mutating.includes('admin:bot-block') && mutating.includes('bot:command'));
+    for (const type of mutating) {
+        await assert.rejects(dispatchAction(actions, manager, { ...ownerContext, role: 'admin', readOnly: true }, { type, id: ALPHA }), /read-only/, type);
     }
     assert.deepEqual(calls, []);
 });
@@ -814,4 +816,70 @@ test('sends bot events, snapshots and API results only to the bot owner', async 
     assert.deepEqual((await (await fetch(`${origin}/api/bots`)).json()).bots.map(bot => bot.id), [ALPHA]);
     owner.socket.close();
     other.socket.close();
+});
+
+test('admin actions are admin-only and use the same dispatcher over HTTP', async t => {
+    const calls = [];
+    const admin = {
+        listUsers: async () => [{ id: USER_ID }],
+        blockBot: async (context, id, reason) => { calls.push(['blockBot', context.actorId, context.ip, id, reason]); return { id }; }
+    };
+    const adminIdentity = { ...testIdentity, role: 'admin' };
+    const auth = fakeAuth({ identity: adminIdentity });
+    const { origin, url, manager } = await openServer(t, { auth, admin, allowedOrigins: [] });
+    const post = (body, headers = {}) => fetch(`${origin}/api/admin/actions`, {
+        method: 'POST', headers: { 'content-type': 'application/json', origin, ...headers }, body: JSON.stringify(body)
+    });
+
+    const listed = await post({ type: 'admin:users' });
+    assert.equal(listed.status, 200);
+    assert.deepEqual(await listed.json(), { ok: true, result: { users: [{ id: USER_ID }] } });
+    assert.deepEqual(await (await post({ type: 'admin:bot-block', id: ALPHA, reason: 'r' })).json(), { ok: true, result: { id: ALPHA } });
+    assert.equal(calls[0][0], 'blockBot');
+    assert.equal(calls[0][1], USER_ID);
+    assert.match(calls[0][2], /127\.0\.0\.1/, 'the audit context carries the client address');
+
+    const asUser = await post({ type: 'admin:users' }, { 'x-test-user': 'other' });
+    assert.equal(asUser.status, 403);
+    assert.equal((await asUser.json()).error, 'You do not have permission to do that');
+    assert.equal((await post({ type: 'bot:command', id: ALPHA, command: '/x' })).status, 400, 'only admin actions are accepted here');
+    assert.equal((await post({ type: 'admin:users' }, { origin: 'https://evil.example' })).status, 403);
+    assert.equal((await post({ type: 'admin:nope' })).status, 400);
+
+    const userSocket = new WebSocket(url, { headers: { origin, 'x-test-user': 'other' } });
+    await nextSocketMessage(userSocket, 'snapshot');
+    const refused = nextSocketMessage(userSocket, 'action:result');
+    userSocket.send(JSON.stringify({ type: 'admin:bot-block', id: ALPHA, requestId: 'sneaky' }));
+    assert.equal((await refused).error, 'You do not have permission to do that');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(manager.commands, []);
+    userSocket.close();
+});
+
+test('admin-scope actions all need admin permissions, which only admins have', () => {
+    const { actions } = allActions();
+    const adminActions = [...actions].filter(([, action]) => action.scope === 'admin');
+    assert.ok(adminActions.length >= 8);
+    for (const [type, action] of adminActions) {
+        assert.ok(action.permission.startsWith('admin.'), type);
+        assert.equal(ROLE_PERMISSIONS.user.has(action.permission), false, type);
+        assert.equal(ROLE_PERMISSIONS.admin.has(action.permission), true, type);
+    }
+    for (const [type, action] of actions) {
+        if (action.scope !== 'admin') assert.ok(!action.permission.startsWith('admin.'), type);
+    }
+});
+
+test('closes every socket of a blocked user', async t => {
+    const auth = fakeAuth();
+    const { url } = await openServer(t, { auth });
+    const blocked = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
+    const other = new WebSocket(url, { headers: { origin: 'http://localhost:5173', 'x-test-user': 'other' } });
+    await Promise.all([nextSocketMessage(blocked, 'snapshot'), nextSocketMessage(other, 'snapshot')]);
+    const closed = once(blocked, 'close');
+    auth.emit('user-revoked', USER_ID);
+    const [code] = await closed;
+    assert.equal(code, 4003);
+    assert.equal(other.readyState, WebSocket.OPEN);
+    other.close();
 });

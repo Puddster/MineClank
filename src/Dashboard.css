@@ -633,3 +633,24 @@ button.pinboard-content:hover { background: var(--surface-selected); }
 .login-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; }
 .login-help { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 @media (max-width: 720px) { .user-name { display: none; } }
+
+.user-menu-link { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 5px; color: var(--ink-soft); text-decoration: none; font-size: 11px; font-weight: 700; }
+.user-menu-link:hover { color: var(--ink); background: var(--surface); }
+.admin-notice strong { font-weight: 750; }
+.admin-shell { padding-bottom: 48px; }
+.admin-shell > .error-banner { margin: 0 0 14px; }
+.admin-section { margin-bottom: 18px; padding: 18px 20px; }
+.admin-section-heading h2 { margin: 2px 0 12px; color: var(--ink); font-size: 17px; }
+.admin-table-wrap { overflow-x: auto; }
+.admin-table { width: 100%; border-collapse: collapse; font-size: 12px; color: var(--ink-soft); }
+.admin-table th { padding: 7px 10px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 10px; font-weight: 750; letter-spacing: .6px; text-align: left; text-transform: uppercase; white-space: nowrap; }
+.admin-table td { padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.admin-table tr:last-child td { border-bottom: 0; }
+.admin-table td strong { display: block; color: var(--ink); font-weight: 700; }
+.admin-subtle { display: block; color: var(--muted); font-size: 11px; }
+.admin-mono { font-family: var(--mono, ui-monospace, monospace); font-size: 11px; }
+.admin-actions { text-align: right; white-space: nowrap; }
+.admin-actions button { display: inline-flex; align-items: center; gap: 5px; margin-left: 6px; }
+.admin-status { display: inline-block; margin-right: 6px; text-transform: capitalize; }
+.admin-status-blocked { padding: 1px 6px; border: 1px solid var(--danger-border); border-radius: 4px; color: var(--danger-text); background: var(--surface-error); font-size: 10px; font-weight: 700; text-transform: none; }
+.admin-status-active { color: var(--green-action); }

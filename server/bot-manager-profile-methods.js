@@ -8,8 +8,13 @@ export const botManagerProfileMethods = {
         const outcomes = [];
         for (const id of this.records.keys()) {
             if (this.shuttingDown) break;
-            if (!this.records.get(id)?.autoStart) {
+            const record = this.records.get(id);
+            if (!record?.autoStart) {
                 outcomes.push({ id, status: 'disabled' });
+                continue;
+            }
+            if (record.ownerBlocked || record.adminState) {
+                outcomes.push({ id, status: 'held-by-admin' });
                 continue;
             }
             try {
@@ -84,6 +89,7 @@ export const botManagerProfileMethods = {
         if (record.config.auth !== 'microsoft') {
             throw new Error('Microsoft sign-in is only available for Microsoft accounts');
         }
+        this.assertStartAllowed(record);
         await this.clearMicrosoftAuthentication(record);
         this.appendLog(record, 'Starting fresh Microsoft sign-in');
         this.emitState(record);

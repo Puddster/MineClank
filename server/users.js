@@ -130,8 +130,36 @@ export class Users {
         });
     }
 
-    async getById(id) {
-        const { rows } = await this.pool.query(`SELECT ${userColumns} FROM users WHERE id = $1`, [id]);
+    async getById(id, client = this.pool) {
+        const { rows } = await client.query(`SELECT ${userColumns} FROM users WHERE id = $1`, [id]);
         return rows[0] ?? null;
+    }
+
+    // Admins cannot be blocked: remove them from ADMIN_EMAILS (and they lose the role at next sign-in) first.
+    async setStatus(id, status, client = this.pool) {
+        if (status !== 'active' && status !== 'blocked') throw new Error('Invalid user status');
+        const { rows } = await client.query(`
+            UPDATE users SET status = $2, updated_at = now()
+            WHERE id = $1 AND ($2 = 'active' OR role <> 'admin')
+            RETURNING ${userColumns}
+        `, [id, status]);
+        if (rows.length) return rows[0];
+        const existing = await this.getById(id, client);
+        if (!existing) throw new Error('User was not found');
+        throw new Error('Admins cannot be blocked');
+    }
+
+    async list() {
+        const { rows } = await this.pool.query(`
+            SELECT ${userColumns.split(',').map(column => `u.${column.trim()}`).join(', ')},
+                u.created_at AS "createdAt", u.last_login_at AS "lastLoginAt",
+                (SELECT count(*)::int FROM bots b WHERE b.owner_id = u.id) AS "botCount"
+            FROM users u ORDER BY lower(u.email)
+        `);
+        return rows.map(row => ({
+            ...row,
+            createdAt: row.createdAt.toISOString(),
+            lastLoginAt: row.lastLoginAt?.toISOString() ?? null
+        }));
     }
 }

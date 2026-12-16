@@ -8,22 +8,29 @@ export const PERMISSIONS = Object.freeze({
     'bot.control': { mutates: true },
     'bot.manage': { mutates: true },
     'messages.manage': { mutates: true },
-    'devices.manage': { mutates: true }
+    'devices.manage': { mutates: true },
+    'admin.read': { mutates: false },
+    'admin.bots': { mutates: true },
+    'admin.users': { mutates: true }
 });
 
+const userPermissions = ['bot.control', 'bot.manage', 'messages.manage', 'devices.manage'];
+
+// Roles are a column for now; this map is the one place that says what each can do.
 export const ROLE_PERMISSIONS = Object.freeze({
-    user: new Set(Object.keys(PERMISSIONS)),
-    admin: new Set(Object.keys(PERMISSIONS))
+    user: new Set(userPermissions),
+    admin: new Set([...userPermissions, 'admin.read', 'admin.bots', 'admin.users'])
 });
 
 // bot: request.id must name a bot in the caller's scope. user: acts only on the caller's own data.
-export const SCOPES = Object.freeze(['bot', 'user']);
+// admin: acts on any user or bot, so only admin.* permissions may be used with it.
+export const SCOPES = Object.freeze(['bot', 'user', 'admin']);
 
 export const BOT_NOT_FOUND = 'Bot was not found';
 
 export class ActionError extends Error {}
 
-export function createActionHandlers({ manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings }) {
+export function createActionHandlers({ admin = null, manager, savedMessages, pinBoards, broadcastSavedMessages, broadcastPinBoard, notificationSettings, pushNotifications, notificationMonitor, broadcastNotificationSettings }) {
     const requireSavedMessages = () => {
         if (!savedMessages) throw new Error('Saved messages are unavailable');
         return savedMessages;
@@ -38,6 +45,11 @@ export function createActionHandlers({ manager, savedMessages, pinBoards, broadc
     };
     const bot = (permission, handler) => ({ scope: 'bot', permission, handler });
     const user = (permission, handler) => ({ scope: 'user', permission, handler });
+    const requireAdmin = () => {
+        if (!admin) throw new Error('Admin actions are unavailable');
+        return admin;
+    };
+    const adminAction = (permission, handler) => ({ scope: 'admin', permission, handler: (request, context) => handler(requireAdmin(), request, context) });
 
     return new Map([
         ['bot:start', bot('bot.control', request => manager.start(request.id))],
@@ -123,6 +135,16 @@ export function createActionHandlers({ manager, savedMessages, pinBoards, broadc
             await broadcastSavedMessages(context.userId);
             return result;
         })],
+        ['admin:users', adminAction('admin.read', async service => ({ users: await service.listUsers() }))],
+        ['admin:bots', adminAction('admin.read', async service => ({ bots: await service.listBots() }))],
+        ['admin:audit', adminAction('admin.read', async (service, request) => ({
+            entries: await service.listAudit({ limit: request.limit, before: request.before })
+        }))],
+        ['admin:bot-kill', adminAction('admin.bots', (service, request, context) => service.killBot(context, request.id, request.reason))],
+        ['admin:bot-block', adminAction('admin.bots', (service, request, context) => service.blockBot(context, request.id, request.reason))],
+        ['admin:bot-unblock', adminAction('admin.bots', (service, request, context) => service.unblockBot(context, request.id))],
+        ['admin:user-block', adminAction('admin.users', (service, request, context) => service.blockUser(context, request.userId, request.reason))],
+        ['admin:user-unblock', adminAction('admin.users', (service, request, context) => service.unblockUser(context, request.userId))],
         ['saved-message:delete', user('messages.manage', async (request, context) => {
             const result = await requireSavedMessages().delete(context.userId, request.messageId);
             if (pinBoards) {
@@ -136,7 +158,8 @@ export function createActionHandlers({ manager, savedMessages, pinBoards, broadc
 
 export async function dispatchAction(actions, manager, context, request) {
     const action = actions.get(request.type);
-    if (!action || !SCOPES.includes(action.scope) || !PERMISSIONS[action.permission] || typeof action.handler !== 'function') {
+    if (!action || !SCOPES.includes(action.scope) || !PERMISSIONS[action.permission] || typeof action.handler !== 'function' ||
+        (action.scope === 'admin') !== action.permission.startsWith('admin.')) {
         throw new ActionError('Unsupported action');
     }
     if (!context?.userId || !ROLE_PERMISSIONS[context.role]?.has(action.permission)) {
