@@ -9,6 +9,7 @@ import { createControlServer } from '../server/ws.js';
 import { PinBoards } from '../server/pin-boards.js';
 import { NotificationSettings, defaultNotificationSettings } from '../server/notification-settings.js';
 import { PushNotifications } from '../server/push-notifications.js';
+import { createTestPool, databaseTest } from './helpers/postgres.js';
 
 class FakeManager extends EventEmitter {
     constructor() {
@@ -469,10 +470,8 @@ test('streams and updates the shared saved-message library', async t => {
     socket.close();
 });
 
-test('synchronizes pin boards and removes deleted message references', async t => {
-    const directory = await mkdtemp(join(tmpdir(), 'mineclank-pin-socket-'));
-    const pinBoards = new PinBoards(join(directory, 'pins.sqlite'));
-    t.after(async () => { pinBoards.close(); await rm(directory, { recursive: true, force: true }); });
+databaseTest('synchronizes pin boards and removes deleted message references', async t => {
+    const pinBoards = new PinBoards(await createTestPool(t));
     const savedMessages = new FakeSavedMessages();
     savedMessages.create({ title: 'Welcome', category: '', message: 'Hello' });
     const { url } = await openServer(t, { savedMessages, pinBoards });
@@ -523,12 +522,11 @@ test('synchronizes pin boards and removes deleted message references', async t =
     second.close();
 });
 
-test('shares notification settings and validates device actions', async t => {
-    const directory = await mkdtemp(join(tmpdir(), 'mineclank-notification-socket-'));
-    const notificationSettings = new NotificationSettings(join(directory, 'notifications.sqlite'));
-    t.after(async () => { notificationSettings.close(); await rm(directory, { recursive: true, force: true }); });
+databaseTest('shares notification settings and validates device actions', async t => {
+    const notificationSettings = new NotificationSettings(await createTestPool(t));
+    await notificationSettings.load();
     const sent = [];
-    const pushNotifications = new PushNotifications(notificationSettings, { send: async (...args) => { sent.push(args); } });
+    const pushNotifications = await new PushNotifications(notificationSettings, { send: async (...args) => { sent.push(args); } }).initialize();
     const { url } = await openServer(t, { notificationSettings, pushNotifications });
     const first = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
     const second = new WebSocket(url, { headers: { origin: 'http://localhost:5173' } });
@@ -557,7 +555,7 @@ test('shares notification settings and validates device actions', async t => {
     const removed = nextSocketMessage(first, 'action:result');
     first.send(JSON.stringify({ type: 'notifications:unsubscribe', endpoint: subscription.endpoint, requestId: 'remove' }));
     assert.equal((await removed).ok, true);
-    assert.equal(notificationSettings.listSubscriptions().length, 0);
+    assert.equal((await notificationSettings.listSubscriptions()).length, 0);
     first.close();
     second.close();
 });

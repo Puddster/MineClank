@@ -5,10 +5,15 @@ const missingSkinCacheTtlMs = 24 * 60 * 60 * 1000;
 const skinLookupVersion = 2;
 
 export const botManagerSkinMethods = {
-    scheduleSkinLookup(record) {
+    async scheduleSkinLookup(record) {
         const username = record.config.username;
         const now = Date.now();
-        const cached = this.botSettings?.getCachedSkin?.(username);
+        let cached = null;
+        try {
+            cached = await this.botSettings?.getCachedSkin?.(username);
+        } catch (error) {
+            this.logger.warn(`[server] Unable to read cached skin for ${username}: ${error.message}`);
+        }
         if (cached) {
             record.skinUrl = cached.skinUrl;
             const ttl = cached.skinUrl ? skinCacheTtlMs : missingSkinCacheTtlMs;
@@ -35,7 +40,7 @@ export const botManagerSkinMethods = {
         if (!lookup) {
             lookup = this.skinLookupQueue.then(async () => {
                 const skinUrl = await fetchMinecraftSkin(username, this.fetchImpl);
-                this.botSettings?.cacheSkin?.(username, skinUrl);
+                await this.botSettings?.cacheSkin?.(username, skinUrl);
                 return skinUrl;
             });
             this.skinLookupPromises.set(normalizedUsername, lookup);

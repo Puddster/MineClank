@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import Database from 'better-sqlite3';
+import { existsSync, readFileSync } from 'node:fs';
 import { parseConfig } from './config-loader.js';
+import { requirePool, withTransaction } from './database.js';
 import { DEFAULT_QUICK_COMMANDS } from '../shared/quick-commands.js';
+
+const legacyImportedKey = 'legacy_profiles_imported';
 
 function storedProfile(config) {
     return {
@@ -29,150 +30,110 @@ function parseLegacyAutoStart(filePath) {
 }
 
 export class BotSettings {
-    constructor(databasePath, { legacySettingsPath = null } = {}) {
-        if (typeof databasePath !== 'string' || !databasePath) {
-            throw new Error('A bot settings database path is required');
-        }
-        mkdirSync(dirname(databasePath), { recursive: true });
-        this.database = new Database(databasePath);
-        this.database.pragma('journal_mode = WAL');
-        this.database.exec(`
-            CREATE TABLE IF NOT EXISTS bot_profiles (
-                id TEXT PRIMARY KEY,
-                profile TEXT NOT NULL,
-                auto_start INTEGER NOT NULL DEFAULT 1 CHECK (auto_start IN (0, 1))
-            );
-            CREATE TABLE IF NOT EXISTS bot_settings_metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS bot_skin_cache (
-                username TEXT PRIMARY KEY COLLATE NOCASE,
-                skin_url TEXT,
-                fetched_at INTEGER NOT NULL,
-                lookup_version INTEGER NOT NULL DEFAULT 0
-            )
-        `);
-        const skinCacheColumns = this.database.prepare('PRAGMA table_info(bot_skin_cache)').all();
-        if (!skinCacheColumns.some(column => column.name === 'lookup_version')) {
-            this.database.exec('ALTER TABLE bot_skin_cache ADD COLUMN lookup_version INTEGER NOT NULL DEFAULT 0');
-        }
+    constructor(pool, { legacySettingsPath = null } = {}) {
+        this.pool = requirePool(pool, 'bot settings');
         this.legacySettingsPath = legacySettingsPath;
-        this.selectProfiles = this.database.prepare(
-            'SELECT id, profile, auto_start AS autoStart FROM bot_profiles ORDER BY id COLLATE NOCASE'
-        );
-        this.selectProfile = this.database.prepare(
-            'SELECT id, profile, auto_start AS autoStart FROM bot_profiles WHERE id = ?'
-        );
-        this.insertProfile = this.database.prepare(
-            'INSERT INTO bot_profiles (id, profile, auto_start) VALUES (?, ?, ?)'
-        );
-        this.updateProfileStatement = this.database.prepare(
-            'UPDATE bot_profiles SET profile = ?, auto_start = ? WHERE id = ?'
-        );
-        this.updateAutoStartStatement = this.database.prepare(
-            'UPDATE bot_profiles SET auto_start = ? WHERE id = ?'
-        );
-        this.deleteProfileStatement = this.database.prepare('DELETE FROM bot_profiles WHERE id = ?');
-        this.selectSkinCache = this.database.prepare(
-            'SELECT skin_url AS skinUrl, fetched_at AS fetchedAt, lookup_version AS lookupVersion FROM bot_skin_cache WHERE username = ?'
-        );
-        this.upsertSkinCache = this.database.prepare(`
-            INSERT INTO bot_skin_cache (username, skin_url, fetched_at, lookup_version)
-            VALUES (?, ?, ?, 2)
-            ON CONFLICT(username) DO UPDATE SET
-                skin_url = excluded.skin_url,
-                fetched_at = excluded.fetched_at,
-                lookup_version = excluded.lookup_version
-        `);
-        this.hasImportedLegacy = this.database.prepare(
-            "SELECT value FROM bot_settings_metadata WHERE key = 'legacy_profiles_imported'"
-        );
-        this.markLegacyImported = this.database.prepare(
-            "INSERT INTO bot_settings_metadata (key, value) VALUES ('legacy_profiles_imported', 'true')"
-        );
-        this.importTransaction = this.database.transaction((configs, autoStart) => {
+    }
+
+    async importLegacyProfiles(configs) {
+        const autoStart = parseLegacyAutoStart(this.legacySettingsPath);
+        return withTransaction(this.pool, async client => {
+            const marked = await client.query(
+                'INSERT INTO app_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING',
+                [legacyImportedKey, 'true']
+            );
+            if (!marked.rowCount) return false;
             for (const config of configs) {
-                if (!this.selectProfile.get(config.id)) {
-                    this.insertProfile.run(
-                        config.id,
-                        JSON.stringify(storedProfile(config)),
-                        autoStart[config.id] === false ? 0 : 1
-                    );
-                }
+                await client.query(
+                    'INSERT INTO bot_profiles (id, profile, auto_start) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING',
+                    [config.id, storedProfile(config), autoStart[config.id] !== false]
+                );
             }
-            this.markLegacyImported.run();
+            return true;
         });
     }
 
-    importLegacyProfiles(configs) {
-        if (this.hasImportedLegacy.get()) return false;
-        this.importTransaction(configs, parseLegacyAutoStart(this.legacySettingsPath));
-        return true;
+    async needsLegacyImport() {
+        const { rowCount } = await this.pool.query('SELECT 1 FROM app_metadata WHERE key = $1', [legacyImportedKey]);
+        return rowCount === 0;
     }
 
-    needsLegacyImport() {
-        return !this.hasImportedLegacy.get();
-    }
-
-    listProfiles(authDir) {
-        return this.selectProfiles.all().map(row => ({
-            ...parseConfig(row.id, row.profile, authDir),
-            autoStart: Boolean(row.autoStart)
+    async listProfiles(authDir) {
+        const { rows } = await this.pool.query(
+            'SELECT id, profile, auto_start AS "autoStart" FROM bot_profiles ORDER BY lower(id), id'
+        );
+        return rows.map(row => ({
+            ...parseConfig(row.id, JSON.stringify(row.profile), authDir),
+            autoStart: row.autoStart
         }));
     }
 
-    getAutoStart(id) {
-        const row = this.selectProfile.get(id);
-        if (!row) throw new Error(`Unknown bot: ${id}`);
-        return Boolean(row.autoStart);
+    async getAutoStart(id) {
+        const { rows } = await this.pool.query('SELECT auto_start AS "autoStart" FROM bot_profiles WHERE id = $1', [id]);
+        if (!rows.length) throw new Error(`Unknown bot: ${id}`);
+        return rows[0].autoStart;
     }
 
-    createProfile(id, profile, autoStart, authDir) {
+    async createProfile(id, profile, autoStart, authDir) {
         const newProfile = profile?.quickCommands === undefined
             ? { ...profile, quickCommands: DEFAULT_QUICK_COMMANDS }
             : profile;
         const config = parseConfig(id, JSON.stringify(newProfile), authDir);
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        this.insertProfile.run(id, JSON.stringify(storedProfile(config)), autoStart ? 1 : 0);
+        try {
+            await this.pool.query(
+                'INSERT INTO bot_profiles (id, profile, auto_start) VALUES ($1, $2, $3)',
+                [id, storedProfile(config), autoStart]
+            );
+        } catch (error) {
+            if (error.code === '23505') throw new Error(`Bot already exists: ${id}`);
+            throw error;
+        }
         return { ...config, autoStart };
     }
 
-    updateProfile(id, profile, autoStart, authDir) {
+    async updateProfile(id, profile, autoStart, authDir) {
         const config = parseConfig(id, JSON.stringify(profile), authDir);
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        const result = this.updateProfileStatement.run(
-            JSON.stringify(storedProfile(config)),
-            autoStart ? 1 : 0,
-            id
+        const result = await this.pool.query(
+            'UPDATE bot_profiles SET profile = $1, auto_start = $2 WHERE id = $3',
+            [storedProfile(config), autoStart, id]
         );
-        if (!result.changes) throw new Error(`Unknown bot: ${id}`);
+        if (!result.rowCount) throw new Error(`Unknown bot: ${id}`);
         return { ...config, autoStart };
     }
 
-    setAutoStart(id, enabled) {
+    async setAutoStart(id, enabled) {
         if (typeof enabled !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        const result = this.updateAutoStartStatement.run(enabled ? 1 : 0, id);
-        if (!result.changes) throw new Error(`Unknown bot: ${id}`);
+        const result = await this.pool.query('UPDATE bot_profiles SET auto_start = $1 WHERE id = $2', [enabled, id]);
+        if (!result.rowCount) throw new Error(`Unknown bot: ${id}`);
     }
 
-    deleteProfile(id) {
-        const result = this.deleteProfileStatement.run(id);
-        if (!result.changes) throw new Error(`Unknown bot: ${id}`);
+    async deleteProfile(id) {
+        const result = await this.pool.query('DELETE FROM bot_profiles WHERE id = $1', [id]);
+        if (!result.rowCount) throw new Error(`Unknown bot: ${id}`);
     }
 
-    getCachedSkin(username) {
-        return this.selectSkinCache.get(username) || null;
+    async getCachedSkin(username) {
+        const { rows } = await this.pool.query(
+            'SELECT skin_url AS "skinUrl", fetched_at AS "fetchedAt", lookup_version AS "lookupVersion" FROM bot_skin_cache WHERE username_key = $1',
+            [String(username).toLowerCase()]
+        );
+        if (!rows.length) return null;
+        return { ...rows[0], fetchedAt: Number(rows[0].fetchedAt) };
     }
 
-    cacheSkin(username, skinUrl, fetchedAt = Date.now()) {
+    async cacheSkin(username, skinUrl, fetchedAt = Date.now()) {
         if (typeof username !== 'string' || !username) throw new Error('A username is required for skin caching');
         if (skinUrl !== null && typeof skinUrl !== 'string') throw new Error('Skin URL must be a string or null');
         if (!Number.isFinite(fetchedAt)) throw new Error('Skin cache timestamp must be a number');
-        this.upsertSkinCache.run(username, skinUrl, fetchedAt);
-    }
-
-    close() {
-        this.database.close();
+        await this.pool.query(`
+            INSERT INTO bot_skin_cache (username_key, skin_url, fetched_at, lookup_version)
+            VALUES ($1, $2, $3, 2)
+            ON CONFLICT (username_key) DO UPDATE SET
+                skin_url = excluded.skin_url,
+                fetched_at = excluded.fetched_at,
+                lookup_version = excluded.lookup_version
+        `, [username.toLowerCase(), skinUrl, Math.trunc(fetchedAt)]);
     }
 }

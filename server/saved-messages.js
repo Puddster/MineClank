@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import Database from 'better-sqlite3';
+import { requirePool } from './database.js';
 
 const maxTitleLength = 80;
 const maxCategoryLength = 40;
@@ -44,78 +42,59 @@ function validateId(id) {
     return id;
 }
 
+const selectColumns = 'id, title, category, message, created_at AS "createdAt", updated_at AS "updatedAt"';
+
+function rowToMessage(row) {
+    return {
+        ...row,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString()
+    };
+}
+
 export class SavedMessages {
-    constructor(databasePath) {
-        if (typeof databasePath !== 'string' || !databasePath) {
-            throw new Error('A saved messages database path is required');
-        }
-        mkdirSync(dirname(databasePath), { recursive: true });
-        this.database = new Database(databasePath);
-        this.database.pragma('journal_mode = WAL');
-        this.database.exec(`
-            CREATE TABLE IF NOT EXISTS saved_messages (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                category TEXT NOT NULL DEFAULT '',
-                message TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-        `);
-        this.listStatement = this.database.prepare(`
-            SELECT id, title, category, message, created_at AS createdAt, updated_at AS updatedAt
-            FROM saved_messages
-            ORDER BY category COLLATE NOCASE, title COLLATE NOCASE, id
-        `);
-        this.getStatement = this.database.prepare(`
-            SELECT id, title, category, message, created_at AS createdAt, updated_at AS updatedAt
-            FROM saved_messages WHERE id = ?
-        `);
-        this.insertStatement = this.database.prepare(`
-            INSERT INTO saved_messages (id, title, category, message, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-        `);
-        this.updateStatement = this.database.prepare(`
-            UPDATE saved_messages
-            SET title = ?, category = ?, message = ?, updated_at = ?
-            WHERE id = ?
-        `);
-        this.deleteStatement = this.database.prepare('DELETE FROM saved_messages WHERE id = ?');
+    constructor(pool) {
+        this.pool = requirePool(pool, 'saved messages');
     }
 
-    list() {
-        return this.listStatement.all();
+    async list() {
+        const { rows } = await this.pool.query(
+            `SELECT ${selectColumns} FROM saved_messages ORDER BY lower(category), lower(title), id`
+        );
+        return rows.map(rowToMessage);
     }
 
-    create(input) {
+    async has(id) {
+        const { rowCount } = await this.pool.query('SELECT 1 FROM saved_messages WHERE id = $1', [id]);
+        return rowCount > 0;
+    }
+
+    async create(input) {
         const values = validateSavedMessage(input);
-        const id = randomUUID();
-        const now = new Date().toISOString();
-        this.insertStatement.run(id, values.title, values.category, values.message, now, now);
-        return this.getStatement.get(id);
+        const now = new Date();
+        const { rows } = await this.pool.query(
+            `INSERT INTO saved_messages (id, title, category, message, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $5) RETURNING ${selectColumns}`,
+            [randomUUID(), values.title, values.category, values.message, now]
+        );
+        return rowToMessage(rows[0]);
     }
 
-    update(id, input) {
+    async update(id, input) {
         const validId = validateId(id);
         const values = validateSavedMessage(input);
-        const result = this.updateStatement.run(
-            values.title,
-            values.category,
-            values.message,
-            new Date().toISOString(),
-            validId
+        const { rows } = await this.pool.query(
+            `UPDATE saved_messages SET title = $1, category = $2, message = $3, updated_at = $4
+             WHERE id = $5 RETURNING ${selectColumns}`,
+            [values.title, values.category, values.message, new Date(), validId]
         );
-        if (!result.changes) throw new Error('Saved message was not found');
-        return this.getStatement.get(validId);
+        if (!rows.length) throw new Error('Saved message was not found');
+        return rowToMessage(rows[0]);
     }
 
-    delete(id) {
-        const result = this.deleteStatement.run(validateId(id));
-        if (!result.changes) throw new Error('Saved message was not found');
+    async delete(id) {
+        const result = await this.pool.query('DELETE FROM saved_messages WHERE id = $1', [validateId(id)]);
+        if (!result.rowCount) throw new Error('Saved message was not found');
         return { id };
-    }
-
-    close() {
-        this.database.close();
     }
 }

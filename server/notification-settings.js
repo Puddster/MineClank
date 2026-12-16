@@ -1,6 +1,4 @@
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import Database from 'better-sqlite3';
+import { requirePool } from './database.js';
 import { defaultNotificationSettings } from '../shared/notification-defaults.js';
 
 export { defaultNotificationSettings };
@@ -27,69 +25,79 @@ function validateId(id) {
     return id;
 }
 
+// Settings are read on every bot state update, so they are cached in memory and written through to PostgreSQL.
 export class NotificationSettings {
-    constructor(databasePath) {
-        if (typeof databasePath !== 'string' || !databasePath) throw new Error('A notification database path is required');
-        mkdirSync(dirname(databasePath), { recursive: true });
-        this.database = new Database(databasePath);
-        this.database.pragma('journal_mode = WAL');
-        this.database.exec(`
-            CREATE TABLE IF NOT EXISTS notification_settings (bot_id TEXT PRIMARY KEY, settings TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS push_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, subscription TEXT NOT NULL)
-        `);
-        this.select = this.database.prepare('SELECT settings FROM notification_settings WHERE bot_id = ?');
-        this.selectAll = this.database.prepare('SELECT bot_id AS id, settings FROM notification_settings');
-        this.upsert = this.database.prepare('INSERT INTO notification_settings (bot_id, settings) VALUES (?, ?) ON CONFLICT(bot_id) DO UPDATE SET settings = excluded.settings');
-        this.remove = this.database.prepare('DELETE FROM notification_settings WHERE bot_id = ?');
+    constructor(pool) {
+        this.pool = requirePool(pool, 'notification settings');
+        this.cache = new Map();
+    }
+
+    async load() {
+        const { rows } = await this.pool.query('SELECT bot_id AS id, settings FROM notification_settings');
+        this.cache = new Map(rows.map(row => [row.id, validateNotificationSettings(row.settings)]));
     }
 
     get(id) {
-        const row = this.select.get(validateId(id));
-        return row ? validateNotificationSettings(JSON.parse(row.settings)) : { ...defaultNotificationSettings };
+        const settings = this.cache.get(validateId(id));
+        return settings ? { ...settings } : { ...defaultNotificationSettings };
     }
 
     listAll() {
-        return Object.fromEntries(this.selectAll.all().map(row => [row.id, validateNotificationSettings(JSON.parse(row.settings))]));
+        return Object.fromEntries([...this.cache].map(([id, settings]) => [id, { ...settings }]));
     }
 
-    set(id, settings) {
+    async set(id, settings) {
+        const botId = validateId(id);
         const validated = validateNotificationSettings(settings);
-        this.upsert.run(validateId(id), JSON.stringify(validated));
-        return validated;
+        await this.pool.query(
+            'INSERT INTO notification_settings (bot_id, settings) VALUES ($1, $2) ON CONFLICT (bot_id) DO UPDATE SET settings = excluded.settings',
+            [botId, validated]
+        );
+        this.cache.set(botId, validated);
+        return { ...validated };
     }
 
-    deleteBot(id) {
-        this.remove.run(validateId(id));
+    async deleteBot(id) {
+        const botId = validateId(id);
+        await this.pool.query('DELETE FROM notification_settings WHERE bot_id = $1', [botId]);
+        this.cache.delete(botId);
     }
 
-    getMetadata(key) {
-        return this.database.prepare('SELECT value FROM push_metadata WHERE key = ?').get(key)?.value ?? null;
+    async getMetadata(key) {
+        const { rows } = await this.pool.query('SELECT value FROM app_metadata WHERE key = $1', [key]);
+        return rows[0]?.value ?? null;
     }
 
-    setMetadata(key, value) {
-        this.database.prepare('INSERT INTO push_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+    async setMetadata(key, value) {
+        await this.pool.query(
+            'INSERT INTO app_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+            [key, value]
+        );
     }
 
-    saveSubscription(subscription) {
-        this.database.prepare('INSERT INTO push_subscriptions (endpoint, subscription) VALUES (?, ?) ON CONFLICT(endpoint) DO UPDATE SET subscription = excluded.subscription')
-            .run(subscription.endpoint, JSON.stringify(subscription));
+    async setMetadataIfMissing(key, value) {
+        await this.pool.query('INSERT INTO app_metadata (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING', [key, value]);
+        return this.getMetadata(key);
     }
 
-    getSubscription(endpoint) {
-        const row = this.database.prepare('SELECT subscription FROM push_subscriptions WHERE endpoint = ?').get(endpoint);
-        return row ? JSON.parse(row.subscription) : null;
+    async saveSubscription(subscription) {
+        await this.pool.query(
+            'INSERT INTO push_subscriptions (endpoint, subscription) VALUES ($1, $2) ON CONFLICT (endpoint) DO UPDATE SET subscription = excluded.subscription',
+            [subscription.endpoint, subscription]
+        );
     }
 
-    listSubscriptions() {
-        return this.database.prepare('SELECT subscription FROM push_subscriptions').all().map(row => JSON.parse(row.subscription));
+    async getSubscription(endpoint) {
+        const { rows } = await this.pool.query('SELECT subscription FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+        return rows[0]?.subscription ?? null;
     }
 
-    deleteSubscription(endpoint) {
-        this.database.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint);
+    async listSubscriptions() {
+        const { rows } = await this.pool.query('SELECT subscription FROM push_subscriptions ORDER BY endpoint');
+        return rows.map(row => row.subscription);
     }
 
-    close() {
-        this.database.close();
+    async deleteSubscription(endpoint) {
+        await this.pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
     }
 }

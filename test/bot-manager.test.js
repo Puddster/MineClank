@@ -9,6 +9,7 @@ import windowLoader from 'prismarine-windows';
 import minecraftData from 'minecraft-data';
 import { BotManager } from '../server/bot-manager.js';
 import { BotSettings } from '../server/bot-settings.js';
+import { createTestPool, databaseTest } from './helpers/postgres.js';
 import { getItemCategory } from '../server/item-category.js';
 import { parseIncomingDirectMessage, parseOutgoingDirectMessage } from '../server/bot-manager-event-methods.js';
 
@@ -286,8 +287,7 @@ test('refreshes a bot skin from Mojang even when its cache is still fresh', asyn
             fetchedAt: Date.now(),
             lookupVersion: 2
         }),
-        cacheSkin() {},
-        getAutoStart: () => true
+        cacheSkin() {}
     };
     const fetchImpl = async url => {
         if (url.startsWith('https://api.mojang.com/users/profiles/minecraft/')) {
@@ -529,11 +529,11 @@ test('inventory moves merge, swap and reject unsafe operations without losing it
 test('auto-start preferences filter startup while allowing manual starts', async t => {
     const values = new Map();
     const botSettings = {
-        getAutoStart: id => values.get(id) ?? true,
-        setAutoStart: (id, enabled) => values.set(id, enabled)
+        setAutoStart: async (id, enabled) => { values.set(id, enabled); }
     };
     const { manager, bots } = await setupManager(t, { botSettings });
-    assert.deepEqual(manager.setAutoStart('beta', false), { id: 'beta', autoStart: false });
+    assert.deepEqual(await manager.setAutoStart('beta', false), { id: 'beta', autoStart: false });
+    assert.equal(values.get('beta'), false);
     assert.equal(manager.getSnapshot().find(bot => bot.id === 'beta').autoStart, false);
 
     const starting = manager.startAllSequential();
@@ -550,16 +550,11 @@ test('auto-start preferences filter startup while allowing manual starts', async
     assert.equal((await manualStart).status, 'online');
 });
 
-test('creates, updates, and deletes database-backed bot profiles safely', async t => {
-    const root = await mkdtemp(join(os.tmpdir(), 'mf-fe-profile-store-'));
-    const botSettings = new BotSettings(join(root, 'bots.sqlite'));
+databaseTest('creates, updates, and deletes database-backed bot profiles safely', async t => {
+    const botSettings = new BotSettings(await createTestPool(t));
     const { manager, bots } = await setupManager(t, { botSettings });
-    t.after(async () => {
-        botSettings.close();
-        await rm(root, { recursive: true, force: true });
-    });
 
-    assert.deepEqual(manager.createBotProfile('gamma', {
+    assert.deepEqual(await manager.createBotProfile('gamma', {
         username: 'Gamma',
         host: 'server.test',
         auth: 'offline',

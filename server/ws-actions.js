@@ -25,29 +25,29 @@ export function createActionHandlers({ manager, savedMessages, pinBoards, broadc
         ['bot:profile-delete', async request => {
             const result = await manager.deleteBotProfile(request.id);
             if (pinBoards) {
-                pinBoards.deleteBot(request.id);
-                broadcastPinBoard(request.id);
+                await pinBoards.deleteBot(request.id);
+                await broadcastPinBoard(request.id);
             }
-            notificationSettings?.deleteBot(request.id);
+            await notificationSettings?.deleteBot(request.id);
             notificationMonitor?.deleteBot(request.id);
             return result;
         }],
-        ['notifications:settings', request => {
+        ['notifications:settings', async request => {
             const store = requireNotifications();
             if (!manager.getSnapshot().some(bot => bot.id === request.id)) throw new Error('Bot was not found');
-            const settings = store.set(request.id, request.settings);
+            const settings = await store.set(request.id, request.settings);
             notificationMonitor?.reset(request.id);
             broadcastNotificationSettings(request.id);
             return { id: request.id, settings };
         }],
-        ['notifications:subscribe', request => {
+        ['notifications:subscribe', async request => {
             requireNotifications();
-            pushNotifications.subscribe(request.subscription);
+            await pushNotifications.subscribe(request.subscription);
             return {};
         }],
-        ['notifications:unsubscribe', request => {
+        ['notifications:unsubscribe', async request => {
             requireNotifications();
-            pushNotifications.unsubscribe(request.endpoint);
+            await pushNotifications.unsubscribe(request.endpoint);
             return {};
         }],
         ['notifications:test', async request => {
@@ -55,19 +55,19 @@ export function createActionHandlers({ manager, savedMessages, pinBoards, broadc
             await pushNotifications.test(request.endpoint);
             return {};
         }],
-        ['pin-board:set', request => {
+        ['pin-board:set', async request => {
             const board = requirePinBoard(request.id);
             if (request.enabled && request.pin?.type === 'message' &&
-                !requireSavedMessages().list().some(message => message.id === request.pin.ref)) {
+                !(await requireSavedMessages().list()).some(message => message.id === request.pin.ref)) {
                 throw new Error('Saved message was not found');
             }
-            const pins = board.set(request.id, request.pin, request.enabled);
-            broadcastPinBoard(request.id);
+            const pins = await board.set(request.id, request.pin, request.enabled);
+            await broadcastPinBoard(request.id);
             return { id: request.id, pins };
         }],
-        ['pin-board:move', request => {
-            const pins = requirePinBoard(request.id).move(request.id, request.source, request.target, request.after);
-            broadcastPinBoard(request.id);
+        ['pin-board:move', async request => {
+            const pins = await requirePinBoard(request.id).move(request.id, request.source, request.target, request.after);
+            await broadcastPinBoard(request.id);
             return { id: request.id, pins };
         }],
         ['bot:command', request => manager.sendCommand(request.id, request.command)],
@@ -85,22 +85,22 @@ export function createActionHandlers({ manager, savedMessages, pinBoards, broadc
             request.id, request.windowId, request.slot, request.mouseButton, request.mode
         )],
         ['bot:window-close', request => manager.closeOpenWindow(request.id, request.windowId)],
-        ['saved-message:create', request => {
-            const result = requireSavedMessages().create(request.entry);
-            broadcastSavedMessages();
+        ['saved-message:create', async request => {
+            const result = await requireSavedMessages().create(request.entry);
+            await broadcastSavedMessages();
             return result;
         }],
-        ['saved-message:update', request => {
-            const result = requireSavedMessages().update(request.messageId, request.entry);
-            broadcastSavedMessages();
+        ['saved-message:update', async request => {
+            const result = await requireSavedMessages().update(request.messageId, request.entry);
+            await broadcastSavedMessages();
             return result;
         }],
-        ['saved-message:delete', request => {
-            const result = requireSavedMessages().delete(request.messageId);
+        ['saved-message:delete', async request => {
+            const result = await requireSavedMessages().delete(request.messageId);
             if (pinBoards) {
-                for (const id of pinBoards.deleteMessage(request.messageId)) broadcastPinBoard(id);
+                for (const id of await pinBoards.deleteMessage(request.messageId)) await broadcastPinBoard(id);
             }
-            broadcastSavedMessages();
+            await broadcastSavedMessages();
             return result;
         }]
     ]);

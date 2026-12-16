@@ -3,6 +3,7 @@ import 'dotenv/config';
 import { fileURLToPath } from 'node:url';
 import { BotManager } from './bot-manager.js';
 import { BotSettings } from './bot-settings.js';
+import { createPool, runMigrations } from './database.js';
 import { SavedMessages } from './saved-messages.js';
 import { PinBoards } from './pin-boards.js';
 import { createControlServer } from './ws.js';
@@ -12,7 +13,9 @@ import { NotificationMonitor } from './notification-monitor.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dataDir = resolve(projectRoot, process.env.MINECLANK_DATA_DIR || '.data');
-const botSettings = new BotSettings(resolve(dataDir, 'bots.sqlite'), {
+const pool = createPool();
+await runMigrations(pool);
+const botSettings = new BotSettings(pool, {
     legacySettingsPath: resolve(dataDir, 'bot-settings.json')
 });
 const manager = new BotManager({
@@ -21,23 +24,22 @@ const manager = new BotManager({
     botSettings
 });
 await manager.initialize();
-const savedMessages = new SavedMessages(
-    resolve(dataDir, 'saved-messages.sqlite')
-);
-const pinBoards = new PinBoards(resolve(dataDir, 'pin-boards.sqlite'));
-const notificationSettings = new NotificationSettings(resolve(dataDir, 'notifications.sqlite'));
-const pushNotifications = new PushNotifications(notificationSettings, { subject: process.env.PUSH_VAPID_SUBJECT || 'mailto:admin@localhost' });
+const savedMessages = new SavedMessages(pool);
+const pinBoards = new PinBoards(pool);
+const notificationSettings = new NotificationSettings(pool);
+await notificationSettings.load();
+const pushNotifications = await new PushNotifications(notificationSettings, { subject: process.env.PUSH_VAPID_SUBJECT || 'mailto:admin@localhost' }).initialize();
 const notificationMonitor = new NotificationMonitor(manager, notificationSettings, pushNotifications);
 const botIds = new Set(manager.getSnapshot().map(bot => bot.id));
-const messageIds = new Set(savedMessages.list().map(message => message.id));
-for (const [id, pins] of Object.entries(pinBoards.listAll())) {
-    if (!botIds.has(id)) pinBoards.deleteBot(id);
+const messageIds = new Set((await savedMessages.list()).map(message => message.id));
+for (const [id, pins] of Object.entries(await pinBoards.listAll())) {
+    if (!botIds.has(id)) await pinBoards.deleteBot(id);
     else for (const pin of pins) {
-        if (pin.type === 'message' && !messageIds.has(pin.ref)) pinBoards.set(id, pin, false);
+        if (pin.type === 'message' && !messageIds.has(pin.ref)) await pinBoards.set(id, pin, false);
     }
 }
 for (const id of Object.keys(notificationSettings.listAll())) {
-    if (!botIds.has(id)) notificationSettings.deleteBot(id);
+    if (!botIds.has(id)) await notificationSettings.deleteBot(id);
 }
 const controlServer = createControlServer({ manager, savedMessages, pinBoards, notificationSettings, pushNotifications, notificationMonitor });
 const address = await controlServer.listen();
@@ -54,10 +56,7 @@ async function shutdown(signal) {
     await manager.close();
     await controlServer.close();
     await pushNotifications.close();
-    savedMessages.close();
-    pinBoards.close();
-    notificationSettings.close();
-    botSettings.close();
+    await pool.end();
 }
 
 process.once('SIGINT', () => void shutdown('SIGINT'));

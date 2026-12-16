@@ -9,6 +9,7 @@
     "complexity": "eslint",
     "lint": "oxlint",
     "preview": "vite preview",
+    "db:import-sqlite": "node scripts/import-sqlite.js",
     "server": "node server/index.js",
     "start": "node server/index.js",
     "test": "node --test test/bot-manager.test.js test/bot-settings.test.js test/chat-colors.test.js test/chat-player-links.test.js test/client.test.js test/command-input.test.js test/config-loader.test.js test/item-snapshot.test.js test/saved-messages.test.js test/pin-boards.test.js test/notification-settings.test.js test/notification-monitor.test.js test/ws.test.js"
@@ -20,6 +21,7 @@
     "express": "^5.3.0",
     "lucide-react": "^1.70.0",
     "mineflayer": "github:PrismarineJS/mineflayer#master",
+    "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "web-push": "^4.0.0",

@@ -49,14 +49,14 @@ export function createControlServer({
     const server = createServer(app);
     const webSockets = new WebSocketServer({ noServer: true, maxPayload: requestLimit });
     const originSet = new Set(allowedOrigins);
-    const broadcastSavedMessages = () => {
-        const payload = JSON.stringify({ type: 'saved-messages:update', messages: savedMessages.list() });
+    const broadcastSavedMessages = async () => {
+        const payload = JSON.stringify({ type: 'saved-messages:update', messages: await savedMessages.list() });
         for (const client of webSockets.clients) {
             if (client.readyState === WebSocket.OPEN) client.send(payload);
         }
     };
-    const broadcastPinBoard = id => {
-        const payload = JSON.stringify({ type: 'pin-board:update', id, pins: pinBoards.list(id) });
+    const broadcastPinBoard = async id => {
+        const payload = JSON.stringify({ type: 'pin-board:update', id, pins: await pinBoards.list(id) });
         for (const client of webSockets.clients) {
             if (client.readyState === WebSocket.OPEN) client.send(payload);
         }
@@ -110,17 +110,25 @@ export function createControlServer({
         });
     });
 
-    webSockets.on('connection', socket => {
+    const sendInitialState = async socket => {
         sendJson(socket, { type: 'snapshot', bots: manager.getSnapshot() });
-        if (savedMessages) {
-            sendJson(socket, { type: 'saved-messages:snapshot', messages: savedMessages.list() });
-        }
-        if (pinBoards) sendJson(socket, { type: 'pin-boards:snapshot', boards: pinBoards.listAll() });
+        const [messages, boards] = await Promise.all([savedMessages?.list(), pinBoards?.listAll()]);
+        if (savedMessages) sendJson(socket, { type: 'saved-messages:snapshot', messages });
+        if (pinBoards) sendJson(socket, { type: 'pin-boards:snapshot', boards });
         if (notificationSettings && pushNotifications) {
             sendJson(socket, { type: 'notification-settings:snapshot', settings: notificationSettings.listAll(), publicKey: pushNotifications.publicKey });
         }
+    };
+
+    webSockets.on('connection', socket => {
+        // Requests wait for the initial snapshots so clients never see an update before the state it changes.
+        const ready = sendInitialState(socket).catch(error => {
+            console.error(`[server] Unable to load initial state: ${error.message}`);
+            socket.close(1011, 'Unable to load initial state');
+        });
 
         socket.on('message', async (data, isBinary) => {
+            await ready;
             let requestId;
             try {
                 if (isBinary || data.length > requestLimit) throw new Error('Invalid or oversized request');

@@ -8,7 +8,7 @@ export const botManagerProfileMethods = {
         const outcomes = [];
         for (const id of this.records.keys()) {
             if (this.shuttingDown) break;
-            if (!(this.botSettings?.getAutoStart(id) ?? true)) {
+            if (!this.records.get(id)?.autoStart) {
                 outcomes.push({ id, status: 'disabled' });
                 continue;
             }
@@ -21,24 +21,25 @@ export const botManagerProfileMethods = {
         return outcomes;
     },
 
-    setAutoStart(id, enabled) {
+    async setAutoStart(id, enabled) {
         const record = this.requireRecord(id);
         if (!this.botSettings) throw new Error('Bot settings are unavailable');
         if (typeof enabled !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        this.botSettings.setAutoStart(id, enabled);
+        await this.botSettings.setAutoStart(id, enabled);
+        record.autoStart = enabled;
         this.emitState(record);
         return { id, autoStart: enabled };
     },
 
-    createBotProfile(id, profile, autoStart) {
+    async createBotProfile(id, profile, autoStart) {
         if (!this.botSettings) throw new Error('Bot profile storage is unavailable');
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
         parseConfig(id, JSON.stringify(profile), this.authDir);
         if (this.records.has(id)) throw new Error(`Bot already exists: ${id}`);
-        const savedConfig = this.botSettings.createProfile(id, profile, autoStart, this.authDir);
+        const savedConfig = await this.botSettings.createProfile(id, profile, autoStart, this.authDir);
         const record = this.createRecord(savedConfig);
         this.records.set(id, record);
-        this.scheduleSkinLookup(record);
+        await this.scheduleSkinLookup(record);
         this.publishSnapshot();
         return { id, autoStart };
     },
@@ -50,9 +51,10 @@ export const botManagerProfileMethods = {
         parseConfig(id, JSON.stringify(profile), this.authDir);
         if (record.status !== 'stopped') await this.stop(id);
         const previousUsername = record.config.username;
-        record.config = this.botSettings.updateProfile(id, profile, autoStart, this.authDir);
+        record.config = await this.botSettings.updateProfile(id, profile, autoStart, this.authDir);
+        record.autoStart = autoStart;
         if (previousUsername.toLowerCase() !== record.config.username.toLowerCase()) record.skinUrl = null;
-        this.scheduleSkinLookup(record);
+        await this.scheduleSkinLookup(record);
         this.emitState(record);
         return { id, autoStart };
     },
@@ -61,7 +63,7 @@ export const botManagerProfileMethods = {
         const record = this.requireRecord(id);
         if (!this.botSettings) throw new Error('Bot profile storage is unavailable');
         if (record.status !== 'stopped') await this.stop(id);
-        this.botSettings.deleteProfile(id);
+        await this.botSettings.deleteProfile(id);
         this.records.delete(id);
         this.publishSnapshot();
         return { id, deleted: true };

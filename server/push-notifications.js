@@ -25,39 +25,45 @@ export class PushNotifications {
         this.send = send;
         this.queue = Promise.resolve();
         this.queued = 0;
-        let keys = store.getMetadata('vapid');
-        if (!keys) {
-            keys = JSON.stringify(webPush.generateVAPIDKeys());
-            store.setMetadata('vapid', keys);
-        }
-        this.vapid = { subject, ...JSON.parse(keys) };
+        this.subject = subject;
+        this.vapid = null;
+    }
+
+    async initialize() {
+        // Insert-if-missing keeps the first generated key pair when several servers start at once.
+        const keys = await this.store.setMetadataIfMissing('vapid', JSON.stringify(webPush.generateVAPIDKeys()));
+        this.vapid = { subject: this.subject, ...JSON.parse(keys) };
+        return this;
     }
 
     get publicKey() {
-        return this.vapid.publicKey;
+        return this.vapid?.publicKey ?? null;
     }
 
-    subscribe(subscription) {
+    async subscribe(subscription) {
         const validated = validatePushSubscription(subscription);
-        this.store.saveSubscription(validated);
+        await this.store.saveSubscription(validated);
     }
 
-    unsubscribe(endpoint) {
+    async unsubscribe(endpoint) {
         if (typeof endpoint !== 'string' || endpoint.length > 2048) throw new Error('Invalid push endpoint');
-        this.store.deleteSubscription(endpoint);
+        await this.store.deleteSubscription(endpoint);
     }
 
     async deliver(subscription, payload) {
+        if (!this.vapid) throw new Error('Push notifications are not initialized');
         try {
             await this.send(subscription, JSON.stringify(payload), { vapidDetails: this.vapid, TTL: 300, timeout: 10000 });
         } catch (error) {
-            if (error.statusCode === 404 || error.statusCode === 410) this.store.deleteSubscription(subscription.endpoint);
+            if (error.statusCode === 404 || error.statusCode === 410) {
+                await this.store.deleteSubscription(subscription.endpoint).catch(() => {});
+            }
             throw new Error('Push delivery failed');
         }
     }
 
     async test(endpoint) {
-        const subscription = this.store.getSubscription(endpoint);
+        const subscription = await this.store.getSubscription(endpoint);
         if (!subscription) throw new Error('This device is not subscribed');
         await this.deliver(subscription, { title: 'MineClank', body: 'Test notification' });
     }
@@ -71,7 +77,7 @@ export class PushNotifications {
     }
 
     async deliverBroadcast(payload) {
-        const subscriptions = this.store.listSubscriptions();
+        const subscriptions = await this.store.listSubscriptions();
         for (let index = 0; index < subscriptions.length; index += 8) {
             await Promise.allSettled(subscriptions.slice(index, index + 8).map(subscription => this.deliver(subscription, payload)));
         }

@@ -16,6 +16,20 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: mineclank
+          POSTGRES_PASSWORD: mineclank
+          POSTGRES_DB: mineclank_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mineclank -d mineclank_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -31,6 +45,8 @@ jobs:
 
       - name: Run tests
         run: npm test
+        env:
+          TEST_DATABASE_URL: postgres://mineclank:mineclank@127.0.0.1:5432/mineclank_test
 
       - name: Lint
         run: npm run lint

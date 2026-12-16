@@ -63,15 +63,15 @@ export class BotManager extends EventEmitter {
         await mkdir(this.authDir, { recursive: true });
         let configs;
         if (this.botSettings?.listProfiles) {
-            if (this.botSettings.needsLegacyImport()) {
-                this.botSettings.importLegacyProfiles(await loadBotConfigs(this.configDir, this.authDir));
+            if (await this.botSettings.needsLegacyImport()) {
+                await this.botSettings.importLegacyProfiles(await loadBotConfigs(this.configDir, this.authDir));
             }
-            configs = this.botSettings.listProfiles(this.authDir);
+            configs = await this.botSettings.listProfiles(this.authDir);
         } else {
             configs = await loadBotConfigs(this.configDir, this.authDir);
         }
         this.records = new Map(configs.map(config => [config.id, this.createRecord(config)]));
-        for (const record of this.records.values()) this.scheduleSkinLookup(record);
+        await Promise.all([...this.records.values()].map(record => this.scheduleSkinLookup(record)));
         this.publishSnapshot();
         return this.getSnapshot();
     }
@@ -98,7 +98,7 @@ export class BotManager extends EventEmitter {
             host: record.config.host,
             port: record.config.port,
             profile: profileSnapshot(record.config),
-            autoStart: this.botSettings?.getAutoStart(record.id) ?? true,
+            autoStart: record.autoStart,
             authentication: { ...record.authentication },
             skinUrl: record.skinUrl || onlinePlayers.find(player => player.isSelf)?.skinUrl || null,
             status: record.status,
@@ -178,6 +178,7 @@ export class BotManager extends EventEmitter {
         return {
             id: config.id,
             config,
+            autoStart: config.autoStart ?? true,
             status: 'stopped',
             desired: false,
             bot: null,
