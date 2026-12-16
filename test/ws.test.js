@@ -147,10 +147,11 @@ const viewerIdentity = {
 };
 
 // The x-test-user header picks the other user, so one server can hold sockets of two users.
-function fakeAuth({ identity = testIdentity, provider = 'google' } = {}) {
+function fakeAuth({ identity = testIdentity, provider = 'google', checkSessions } = {}) {
     const listeners = new Map();
     return {
         provider,
+        checkSessions,
         authenticate: async request => ({ other: otherIdentity, viewer: viewerIdentity }[request.headers['x-test-user']] ?? identity),
         createRouter: () => (_request, _response, next) => next(),
         on: (event, listener) => listeners.set(event, listener),
@@ -940,4 +941,93 @@ test('an admin viewing as a user sees their bots, chat and DMs but cannot change
     assert.equal((await closed)[0], 4002);
     assert.equal(owner.socket.readyState, WebSocket.OPEN, "the user's own socket stays open");
     owner.socket.close();
+});
+
+test('caps open sockets per person and rate-limits their actions', async t => {
+    const { createRateLimiter } = await import('../server/rate-limit.js');
+    const { manager, url } = await openServer(t, { maxSocketsPerUser: 2, actionLimiter: createRateLimiter({ rate: 0.001, burst: 2 }) });
+    const connect = async (headers = {}) => {
+        const socket = new WebSocket(url, { headers: { origin: 'http://localhost:5173', ...headers } });
+        const snapshot = nextSocketMessage(socket, 'snapshot');
+        await once(socket, 'open');
+        await snapshot;
+        t.after(() => socket.terminate());
+        return socket;
+    };
+    const first = await connect();
+    const second = await connect();
+    assert.equal(await upgradeStatus(url), 429, 'a third socket of the same person is refused');
+    // The admin viewing as this user counts as themselves, not as the user.
+    await connect({ 'x-test-user': 'viewer' });
+
+    const results = [];
+    for (const requestId of ['a', 'b', 'c']) {
+        const result = nextSocketMessage(first, 'action:result');
+        first.send(JSON.stringify({ type: 'bot:command', id: ALPHA, command: '/spawn', requestId }));
+        results.push(await result);
+    }
+    assert.deepEqual(results.map(result => [result.requestId, result.ok, result.error]), [
+        ['a', true, undefined], ['b', true, undefined], ['c', false, 'Too many requests; try again in a moment']
+    ]);
+    const shared = nextSocketMessage(second, 'action:result');
+    second.send(JSON.stringify({ type: 'bot:command', id: ALPHA, command: '/spawn', requestId: 'd' }));
+    assert.equal((await shared).ok, false, 'the limit is per person, across their sockets');
+    assert.equal(manager.commands.length, 2);
+
+    second.close();
+    await once(second, 'close');
+    await new Promise(resolveSoon => setTimeout(resolveSoon, 20));
+    await connect();
+});
+
+test('sends security headers, and HSTS only over HTTPS', async t => {
+    const { origin } = await openServer(t);
+    const plain = await fetch(`${origin}/api/health`);
+    assert.match(plain.headers.get('content-security-policy'), /default-src 'self'.*frame-ancestors 'none'/);
+    assert.equal(plain.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(plain.headers.get('x-frame-options'), 'DENY');
+    assert.equal(plain.headers.get('strict-transport-security'), null);
+    const proxied = await fetch(`${origin}/api/health`, { headers: { 'x-forwarded-proto': 'https' } });
+    assert.equal(proxied.headers.get('strict-transport-security'), 'max-age=15552000', 'a trusted local proxy terminated TLS');
+});
+
+test('signs out sockets whose session ended and reconnects those whose role or view changed', async t => {
+    const checks = [];
+    let live;
+    const auth = fakeAuth({ checkSessions: async (hashes, options) => {
+        checks.push({ hashes: [...hashes].sort(), renew: options.renew });
+        return live;
+    } });
+    const { app, url } = await openServer(t, { auth, sessionCheckMs: 0 });
+    const connect = async user => {
+        const socket = new WebSocket(url, { headers: { origin: 'http://localhost:5173', 'x-test-user': user } });
+        const snapshot = nextSocketMessage(socket, 'snapshot');
+        await once(socket, 'open');
+        await snapshot;
+        t.after(() => socket.terminate());
+        return socket;
+    };
+    const [player, other, viewer] = [await connect('player'), await connect('other'), await connect('viewer')];
+    const result = nextSocketMessage(player, 'action:result');
+    player.send(JSON.stringify({ type: 'bot:command', id: ALPHA, command: '/spawn', requestId: 'x' }));
+    await result;
+
+    live = new Map([
+        ['session-1', { userId: USER_ID, role: 'user', impersonatingUserId: null }],
+        ['session-3', { userId: OTHER_USER_ID, role: 'admin', impersonatingUserId: USER_ID }]
+    ]);
+    const otherClosed = once(other, 'close');
+    await app.checkSocketSessions();
+    assert.deepEqual(checks.at(-1), { hashes: ['session-1', 'session-2', 'session-3'], renew: ['session-1'] }, 'only sockets that acted renew');
+    const [otherClose] = await otherClosed;
+    assert.equal(otherClose, 4001);
+    assert.equal(player.readyState, WebSocket.OPEN);
+    assert.equal(viewer.readyState, WebSocket.OPEN);
+
+    live.set('session-1', { userId: USER_ID, role: 'admin', impersonatingUserId: null });
+    live.set('session-3', { userId: OTHER_USER_ID, role: 'admin', impersonatingUserId: null });
+    const closes = Promise.all([once(player, 'close'), once(viewer, 'close')]);
+    await app.checkSocketSessions();
+    assert.deepEqual(checks.at(-1).renew, [], 'activity is counted once per check');
+    assert.deepEqual((await closes).map(([code]) => code), [4002, 4002]);
 });

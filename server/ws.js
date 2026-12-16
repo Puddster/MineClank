@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
+import { createRateLimiter, positiveNumberFrom } from './rate-limit.js';
+import { securityHeaders } from './security-headers.js';
 import { ActionError, createActionDispatcher } from './ws-actions.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -20,6 +22,8 @@ function rejectUpgrade(socket, status, message) {
     socket.destroy();
 }
 
+const TOO_MANY_REQUESTS = 'Too many requests; try again in a moment';
+
 export function createControlServer({
     manager,
     savedMessages,
@@ -29,6 +33,13 @@ export function createControlServer({
     notificationMonitor,
     auth,
     admin = null,
+    // Per signed-in person (the admin, while viewing as someone): actions per second, with a burst.
+    actionLimiter = createRateLimiter({
+        rate: positiveNumberFrom(process.env.ACTIONS_PER_SECOND, 10, 'ACTIONS_PER_SECOND'),
+        burst: positiveNumberFrom(process.env.ACTION_BURST, 40, 'ACTION_BURST')
+    }),
+    maxSocketsPerUser = positiveNumberFrom(process.env.MAX_SOCKETS_PER_USER, 10, 'MAX_SOCKETS_PER_USER'),
+    sessionCheckMs = 60_000,
     allowedOrigins = process.env.ALLOWED_ORIGINS
         ? process.env.ALLOWED_ORIGINS.split(',').map(origin => origin.trim()).filter(Boolean)
         : (process.env.NODE_ENV === 'production' ? [] : ['http://localhost:5173', 'http://127.0.0.1:5173']),
@@ -43,11 +54,13 @@ export function createControlServer({
     const app = express();
     app.set('trust proxy', 'loopback, linklocal, uniquelocal');
     app.disable('x-powered-by');
+    app.use(securityHeaders());
     const server = createServer(app);
     const webSockets = new WebSocketServer({ noServer: true, maxPayload: requestLimit });
     const originSet = new Set(allowedOrigins);
     // Sockets are indexed by the user whose data they show; events go only to that user's sockets.
     const socketsByUser = new Map();
+    const socketCountByActor = new Map();
     const sendToUser = (userId, payload) => {
         if (!userId) return;
         const message = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -127,6 +140,7 @@ export function createControlServer({
                 return response.status(400).json({ ok: false, error: 'Unsupported action' });
             }
             response.set('Cache-Control', 'no-store');
+            if (!actionLimiter.take(identity.userId)) return response.status(429).json({ ok: false, error: TOO_MANY_REQUESTS });
             try {
                 response.json({ ok: true, result: await dispatcher.dispatch(contextFor(identity, request.ip), body) });
             } catch (error) {
@@ -172,8 +186,18 @@ export function createControlServer({
             return rejectUpgrade(socket, 503, 'Service Unavailable');
         }
         if (!identity) return rejectUpgrade(socket, 401, 'Unauthorized');
+        if ((socketCountByActor.get(identity.userId) ?? 0) >= maxSocketsPerUser) return rejectUpgrade(socket, 429, 'Too Many Requests');
 
         webSockets.handleUpgrade(request, socket, head, client => {
+            // Checked again here, where it cannot race another upgrade of the same person.
+            const open = socketCountByActor.get(identity.userId) ?? 0;
+            if (open >= maxSocketsPerUser) return client.close(4004, 'Too many connections');
+            socketCountByActor.set(identity.userId, open + 1);
+            client.once('close', () => {
+                const remaining = (socketCountByActor.get(identity.userId) ?? 1) - 1;
+                if (remaining > 0) socketCountByActor.set(identity.userId, remaining);
+                else socketCountByActor.delete(identity.userId);
+            });
             client.identity = identity;
             client.context = contextFor(identity, upgradeIp(request));
             webSockets.emit('connection', client, request);
@@ -237,6 +261,8 @@ export function createControlServer({
                 if (!request || typeof request !== 'object' || Array.isArray(request)) {
                     throw new Error('Request must be a JSON object');
                 }
+                if (!actionLimiter.take(socket.context.actorId)) throw new Error(TOO_MANY_REQUESTS);
+                socket.active = true;
 
                 const result = await dispatcher.dispatch(socket.context, request);
                 if (request.type === 'bot:complete') {
@@ -249,6 +275,35 @@ export function createControlServer({
             }
         });
     });
+
+    // Sockets outlive the request that opened them, so their sessions are checked again every so often:
+    // an expired or deleted session signs the socket out, and a changed role or view makes it reconnect.
+    const checkSocketSessions = async () => {
+        const clients = [...webSockets.clients].filter(client => client.context?.tokenHash);
+        if (!clients.length || !auth.checkSessions) return;
+        const hashes = [...new Set(clients.map(client => client.context.tokenHash))];
+        const renew = [...new Set(clients.filter(client => client.active).map(client => client.context.tokenHash))];
+        let sessions;
+        try {
+            sessions = await auth.checkSessions(hashes, { renew });
+        } catch (error) {
+            console.error(`[server] Unable to check socket sessions: ${error.message}`);
+            return;
+        }
+        if (!sessions) return;
+        for (const client of clients) {
+            client.active = false;
+            const session = sessions.get(client.context.tokenHash);
+            if (!session) {
+                client.close(4001, 'Session expired');
+                continue;
+            }
+            const viewing = client.context.impersonating ? client.context.userId : null;
+            if (session.role !== client.context.role || (session.impersonatingUserId ?? null) !== viewing) client.close(4002, 'View changed');
+        }
+    };
+    const sessionTimer = sessionCheckMs > 0 ? setInterval(checkSocketSessions, sessionCheckMs) : null;
+    sessionTimer?.unref();
 
     manager.on('bot-state', bot => sendToBotOwner(bot.id, { type: 'bot:state', bot }));
     // Each signed-in user gets a snapshot of their own bots only.
@@ -280,6 +335,7 @@ export function createControlServer({
         app,
         server,
         webSockets,
+        checkSocketSessions,
         listen(port = Number(process.env.PORT) || 3001, host = process.env.HOST || '127.0.0.1') {
             return new Promise((resolveListen, rejectListen) => {
                 server.once('error', rejectListen);
@@ -290,6 +346,7 @@ export function createControlServer({
             });
         },
         close() {
+            clearInterval(sessionTimer);
             for (const client of webSockets.clients) client.close(1001, 'Server shutting down');
             webSockets.close();
             return new Promise((resolveClose, rejectClose) => {

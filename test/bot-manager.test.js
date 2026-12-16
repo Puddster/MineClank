@@ -137,6 +137,7 @@ class FakeBot extends EventEmitter {
 async function setupManager(t, {
     connectTimeoutMs = 100,
     botSettings = null,
+    targetPolicy = undefined,
     fetchImpl = async () => ({ status: 404, ok: false })
 } = {}) {
     const root = await mkdtemp(join(os.tmpdir(), 'mf-fe-manager-'));
@@ -161,6 +162,7 @@ async function setupManager(t, {
         configDir,
         authDir,
         botSettings,
+        targetPolicy,
         fetchImpl,
         logger: { warn() {} },
         connectTimeoutMs,
@@ -1002,4 +1004,19 @@ test('sending chat or a command emits it for stats', async t => {
     manager.sendCommand('alpha', '  /home base ');
     manager.sendCommand('alpha', 'hello');
     assert.deepEqual(sent, [{ id: 'alpha', command: '/home base' }, { id: 'alpha', command: 'hello' }]);
+});
+
+databaseTest('a denied target server stops the bot before connecting and cannot be saved', async t => {
+    const { createTargetPolicy } = await import('../server/target-policy.js');
+    const targetPolicy = createTargetPolicy({ denylist: 'server.test', lookup: async () => [], resolveSrv: async () => [] });
+    const botSettings = new BotSettings(await createTestPool(t));
+    const { manager, bots } = await setupManager(t, { botSettings, targetPolicy });
+    const alpha = manager.getSnapshot().find(bot => bot.slug === 'alpha').id;
+    await assert.rejects(manager.start(alpha), /not allowed/);
+    const state = manager.getBot(alpha);
+    assert.equal(state.status, 'stopped');
+    assert.equal(state.lastError, 'Connecting to this server is not allowed');
+    assert.equal(bots.length, 0, 'no connection was opened');
+    await assert.rejects(manager.createBotProfile(await insertUser(botSettings.pool), 'nope', { username: 'N', host: 'SERVER.test', auth: 'offline', onJoin: [] }, false), /not allowed/);
+    await assert.rejects(manager.updateBotProfile(alpha, { username: 'A', host: 'server.test', auth: 'offline', onJoin: [] }, false), /not allowed/);
 });

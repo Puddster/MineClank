@@ -39,7 +39,8 @@ export const botManagerProfileMethods = {
     async createBotProfile(ownerId, slug, profile, autoStart) {
         if (!this.botSettings) throw new Error('Bot profile storage is unavailable');
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        parseConfig(slug, JSON.stringify(profile), this.authDir);
+        const parsed = parseConfig(slug, JSON.stringify(profile), this.authDir);
+        this.targetPolicy.checkHost(parsed.host);
         const savedConfig = await this.botSettings.createProfile(ownerId, slug, profile, autoStart, this.authDir);
         const record = this.createRecord(savedConfig);
         this.records.set(record.id, record);
@@ -52,7 +53,8 @@ export const botManagerProfileMethods = {
         const record = this.requireRecord(id);
         if (!this.botSettings) throw new Error('Bot profile storage is unavailable');
         if (typeof autoStart !== 'boolean') throw new Error('Auto-start setting must be a boolean');
-        parseConfig(record.config.slug ?? id, JSON.stringify(profile), this.authDir);
+        const parsed = parseConfig(record.config.slug ?? id, JSON.stringify(profile), this.authDir);
+        this.targetPolicy.checkHost(parsed.host);
         if (record.status !== 'stopped') await this.stop(id);
         const previousUsername = record.config.username;
         record.config = await this.botSettings.updateProfile(id, profile, autoStart, this.authDir);

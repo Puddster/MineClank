@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { access, mkdir, rename } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { allowAllTargets } from './target-policy.js';
 import mineflayer from 'mineflayer';
 import { loadBotConfigs } from './config-loader.js';
 import { inventorySnapshot, openWindowSnapshot } from './item-snapshot.js';
@@ -27,6 +28,7 @@ export class BotManager extends EventEmitter {
         maxLogs = 200,
         joinCommandDelayMs = 6_000,
         botSettings = null,
+        targetPolicy = allowAllTargets,
         fetchImpl = globalThis.fetch,
         logger = console
     }) {
@@ -36,6 +38,7 @@ export class BotManager extends EventEmitter {
         this.configDir = configDir;
         this.authDir = authDir;
         this.createBot = createBot;
+        this.targetPolicy = targetPolicy;
         this.connectTimeoutMs = connectTimeoutMs;
         this.stopTimeoutMs = stopTimeoutMs;
         this.reconnectBaseMs = reconnectBaseMs;

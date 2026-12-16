@@ -16,6 +16,7 @@ import { NotificationMonitor } from './notification-monitor.js';
 import { AuditLog } from './audit-log.js';
 import { Admin } from './admin.js';
 import { BotEvents, retentionDaysFrom } from './bot-events.js';
+import { createTargetPolicy } from './target-policy.js';
 
 const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dataDir = resolve(projectRoot, process.env.MINECLANK_DATA_DIR || '.data');
@@ -54,7 +55,13 @@ const botSettings = new BotSettings(pool, {
     legacySettingsPath: resolve(dataDir, 'bot-settings.json'),
     maxBotsPerUser
 });
+const targetPolicy = createTargetPolicy({
+    denylist: process.env.TARGET_DENYLIST,
+    allowPrivate: process.env.ALLOW_PRIVATE_TARGETS === 'true'
+});
+console.info(`[server] Target servers: ${targetPolicy.size} denylist entr${targetPolicy.size === 1 ? 'y' : 'ies'}, private addresses ${targetPolicy.allowPrivate ? 'allowed' : 'blocked'}`);
 manager = new BotManager({
+    targetPolicy,
     configDir: resolve(projectRoot, 'configs', 'bots'),
     authDir: resolve(projectRoot, '.auth'),
     botSettings

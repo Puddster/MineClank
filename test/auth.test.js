@@ -259,3 +259,25 @@ databaseTest('the admin sees who they are viewing as in /api/me', async t => {
     assert.equal(viewing.user.email, 'boss@example.com', 'the signed-in user is still the admin');
     assert.deepEqual(viewing.impersonating, { id: ana.user.id, email: 'ana@team.test', displayName: null });
 });
+
+databaseTest('socket session checks report live sessions and renew only active ones', async t => {
+    const pool = await createTestPool(t);
+    const users = new Users(pool, { allowedEmails: ['*'] });
+    const ana = await users.signIn({ provider: 'google', subject: 'g-1', email: 'ana@team.test', emailVerified: true });
+    const sessions = new Sessions(pool, { idleMs: 60_000, absoluteMs: 300_000 });
+    const active = (await sessions.resolve(await sessions.create(ana.id))).tokenHash;
+    const idle = (await sessions.resolve(await sessions.create(ana.id))).tokenHash;
+    const gone = (await sessions.resolve(await sessions.create(ana.id))).tokenHash;
+    await pool.query("UPDATE sessions SET expires_at = now() + interval '10 seconds'");
+    await pool.query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE token_hash = $1", [gone]);
+
+    const live = await sessions.check([active, idle, gone], { renew: [active, gone] });
+    assert.deepEqual([...live.keys()].sort(), [active, idle].sort());
+    assert.deepEqual({ ...live.get(active) }, { tokenHash: active, userId: ana.id, role: 'user', impersonatingUserId: null });
+    const { rows } = await pool.query('SELECT token_hash, expires_at > now() + interval \'30 seconds\' AS renewed FROM sessions');
+    const renewed = Object.fromEntries(rows.map(row => [row.token_hash, row.renewed]));
+    assert.deepEqual([renewed[active], renewed[idle], renewed[gone]], [true, false, false]);
+
+    await pool.query("UPDATE users SET status = 'blocked'");
+    assert.equal((await sessions.check([active])).size, 0);
+});

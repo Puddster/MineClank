@@ -264,9 +264,16 @@ export function createAuth({ config, users, sessions, pool, oidc = null, logger 
         return tokenHashes.length;
     }
 
+    // Proxy sign-in has no sessions to check: null means "unknown", and sockets are left open.
+    async function checkSessions(tokenHashes, options) {
+        if (config.provider === 'proxy' || !tokenHashes.length) return null;
+        return sessions.check(tokenHashes, options);
+    }
+
     return {
         provider: config.provider,
         authenticate,
+        checkSessions,
         createRouter,
         revokeUser,
         saveImpersonation,

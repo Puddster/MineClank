@@ -7,13 +7,32 @@ import { parseIncomingDirectMessage } from './bot-manager-event-methods.js';
 export const botManagerConnectionMethods = {
     queueConnection(record) {
         if (record.connectPromise) return record.connectPromise;
-        const attempt = this.connectionQueue.then(() => this.connectOnce(record));
+        const attempt = this.connectionQueue.then(async () => {
+            await this.checkTarget(record);
+            return this.connectOnce(record);
+        });
         record.connectPromise = attempt;
         this.connectionQueue = attempt.catch(() => {});
         attempt.finally(() => {
             if (record.connectPromise === attempt) record.connectPromise = null;
         }).catch(() => {});
         return attempt;
+    },
+
+    // A denied server stops the bot without retrying: the profile has to change first.
+    async checkTarget(record) {
+        try {
+            await this.targetPolicy.checkTarget(record.config.host, record.config.port);
+        } catch (error) {
+            record.desired = false;
+            clearTimeout(record.reconnectTimer);
+            record.reconnectTimer = null;
+            record.status = 'stopped';
+            record.lastError = error.message;
+            this.appendLog(record, error.message);
+            this.emitState(record);
+            throw error;
+        }
     },
 
     connectOnce(record) {

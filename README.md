@@ -84,7 +84,7 @@ Every admin action is written to the `audit_log` table with who did it, when, fr
 2. Add `<PUBLIC_URL>/auth/callback` as an authorized redirect URI, for example `https://bots.example.net/auth/callback`. For local development add `http://localhost:5173/auth/callback` and set `PUBLIC_URL=http://localhost:5173`.
 3. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `PUBLIC_URL` (the exact browser origin, no path).
 
-Sign-in uses the OpenID Connect authorization code flow with PKCE, state and nonce. Sessions are kept in the database; the browser only holds a random `HttpOnly`, `SameSite=Lax` cookie (`Secure` and `__Host-` prefixed when `PUBLIC_URL` is HTTPS). A session lasts 14 days from its last use and at most 90 days. Signing out ends the session and disconnects its open dashboards.
+Sign-in uses the OpenID Connect authorization code flow with PKCE, state and nonce. Sessions are kept in the database; the browser only holds a random `HttpOnly`, `SameSite=Lax` cookie (`Secure` and `__Host-` prefixed when `PUBLIC_URL` is HTTPS). A session lasts 14 days from its last use and at most 90 days; actions sent from an open dashboard count as use, an idle open tab does not. Signing out ends the session and disconnects its open dashboards, and open dashboards are rechecked every minute, so an expired session, a changed role or the end of **View as** disconnects them too.
 
 ### Trusted reverse proxy (alternative)
 
@@ -103,6 +103,13 @@ npm run build
 $env:NODE_ENV = 'production'
 npm start
 ```
+
+## Limits and security
+
+- **Target servers.** Bots refuse to join private, loopback, link-local and other internal addresses (`10.0.0.0/8`, `192.168.0.0/16`, `127.0.0.1`, `localhost`, `*.local`, single-label names such as `postgres` and so on), so a user cannot point a bot at the server's own network. The check runs when a profile is saved and again before every connection, against the host's resolved addresses and, on the default port, its Minecraft SRV record. Set `ALLOW_PRIVATE_TARGETS=true` to join a server on your own network. `TARGET_DENYLIST` adds servers nobody may join: host names (`bad.example.net`), whole domains (`*.example.org`, which includes `example.org`), IP addresses and CIDR ranges. A bot whose server is refused stops with "Connecting to this server is not allowed" and does not retry.
+- **Rate limits.** Each signed-in person may send `ACTIONS_PER_SECOND` dashboard actions per second (default 10) with a burst of `ACTION_BURST` (default 40), across all their tabs and the admin page; extra actions are refused with "Too many requests". An admin viewing as someone counts against their own limit.
+- **Connections.** Each person may hold `MAX_SOCKETS_PER_USER` open dashboards (default 10); further ones are refused until one closes.
+- **Headers.** Every response carries a strict Content Security Policy (scripts, styles and connections only from the dashboard itself, plus Google Fonts and Minecraft skin images), `X-Frame-Options: DENY`, `nosniff`, a same-origin referrer and opener policy, and over HTTPS `Strict-Transport-Security`. Behind a reverse proxy, HTTPS is detected from `X-Forwarded-Proto`, which is trusted from loopback and private addresses only.
 
 ## Container deployment
 

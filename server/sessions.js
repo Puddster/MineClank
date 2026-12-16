@@ -55,6 +55,31 @@ export class Sessions {
         return rows[0] ? { ...rows[0], tokenHash } : null;
     }
 
+    // For open sockets: which of these sessions still hold, and as whom. Sessions in `renew` had activity
+    // and get the same sliding renewal as an HTTP request; the rest are only checked.
+    async check(tokenHashes, { renew = [] } = {}) {
+        if (renew.length) {
+            await this.pool.query(`
+                UPDATE sessions s SET
+                    last_seen_at = now(),
+                    expires_at = CASE
+                        WHEN s.expires_at - now() < make_interval(secs => $2::double precision / 2000)
+                        THEN LEAST(now() + make_interval(secs => $2::double precision / 1000),
+                                   s.created_at + make_interval(secs => $3::double precision / 1000))
+                        ELSE s.expires_at
+                    END
+                WHERE s.token_hash = ANY($1) AND s.expires_at > now()
+            `, [renew, this.idleMs, this.absoluteMs]);
+        }
+        const { rows } = await this.pool.query(`
+            SELECT s.token_hash AS "tokenHash", u.id AS "userId", u.role,
+                CASE WHEN u.role = 'admin' THEN s.impersonated_user_id END AS "impersonatingUserId"
+            FROM sessions s JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ANY($1) AND u.status = 'active' AND s.expires_at > now()
+        `, [tokenHashes]);
+        return new Map(rows.map(row => [row.tokenHash, row]));
+    }
+
     async setImpersonation(tokenHash, targetUserId, client = this.pool) {
         const result = await client.query('UPDATE sessions SET impersonated_user_id = $2 WHERE token_hash = $1', [tokenHash, targetUserId]);
         if (!result.rowCount) throw new Error('Your session has ended');
